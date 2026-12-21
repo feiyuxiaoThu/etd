@@ -1,0 +1,464 @@
+"""Rolling-horizon optimal-transport MPC and an MPPI baseline.
+
+Both planners act on the same object: a population of *control
+sequences* ``u in [-1, 1]^{N x 2H}`` for the kinematic bicycle model in
+:mod:`etd.planning.vehicle`.  Each frame runs ``n_iterations`` sampling
+rounds, executes the first control, then shifts the horizon and repeats.
+
+They differ in one place — how the population is aggregated:
+
+* :class:`OTMPCPlanner` runs :func:`etd.step.step` with ``score_free``
+  proposals and a balanced Sinkhorn coupling.  The update is
+  **categorical**: each particle resamples one proposal from its row of
+  the coupling, so it commits to a single sample instead of averaging.
+
+* :class:`MPPIPlanner` runs the standard MPPI update: per-particle
+  relative-cost softmax weights and a **barycentric (weighted mean)**
+  update over the same number of samples.
+
+Both then execute the first control of the lowest-cost particle, and
+both share the warm-start shift below, so the aggregation rule is the
+only algorithmic difference.
+
+Why the rule matters: on a symmetric obstacle two control sequences that
+clear it on opposite sides have near-equal cost, and their arithmetic
+mean drives through it — :func:`tests.test_ot_mpc.
+test_bimodal_mean_collides_where_each_mode_clears` demonstrates this on
+the cost alone.  A barycentric update pulls every particle toward that
+mean; a categorical update does not.
+
+Measured (``scripts/demo_ot_mpc_2d.py --n-seeds 8``, default config):
+OT-MPC reached the goal in 8/8 runs on both scenarios; MPPI in 3/8
+(symmetric) and 1/8 (multi).  MPPI did not collide — it stalls, holding
+short of the obstacle at minimum clearances of 0.04 m and 0.07 m against
+OT-MPC's 0.38 m and 0.40 m.  Stalling, not collision, is the observed
+barycentric failure mode here.
+
+Note on ``damping``: the categorical update blends the selected proposal
+with the previous particle (``damping=0.5`` by default) rather than
+replacing it.  Full replacement collapses the population onto one
+sequence and degrades planning, so the blend is load-bearing, not
+cosmetic.
+
+Warm start: after each frame every particle's sequence is shifted left
+by one control step and the final control is repeated.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import NamedTuple
+
+import jax
+import jax.numpy as jnp
+
+from etd.planning.vehicle import Scenario
+from etd.step import init as etd_init
+from etd.step import step as etd_step
+from etd.types import (
+    CostConfig,
+    CouplingConfig,
+    ETDConfig,
+    ProposalConfig,
+    UpdateConfig,
+)
+
+# ---------------------------------------------------------------------------
+# Config & state
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PlannerConfig:
+    """Shared configuration for both planners.
+
+    Attributes:
+        horizon: Control-sequence length *H*.
+        n_particles: Population size *N*.
+        n_proposals: Proposals per particle *M*.
+        n_iterations: Sampling rounds per frame *K*.
+        sigma: Control perturbation scale in normalized units.
+        epsilon: Sinkhorn regularization (OT-MPC only).
+        sinkhorn_iterations: Sinkhorn iteration cap (OT-MPC only).
+        sinkhorn_tolerance: Sinkhorn convergence tolerance (OT-MPC only).
+        damping: Update damping; 1.0 replaces the particle by the
+            selected proposal (OT-MPC only).
+        temperature: Softmax temperature for the MPPI weights.
+    """
+
+    horizon: int = 30
+    n_particles: int = 48
+    n_proposals: int = 12
+    n_iterations: int = 3
+    sigma: float = 0.5
+    epsilon: float = 0.1
+    sinkhorn_iterations: int = 30
+    sinkhorn_tolerance: float = 1e-3
+    damping: float = 0.5
+    temperature: float = 5.0
+
+    @property
+    def control_dim(self) -> int:
+        """Dimension of one flattened control sequence, ``2 * horizon``."""
+        return 2 * self.horizon
+
+
+class PlannerState(NamedTuple):
+    """Planner population.
+
+    Attributes:
+        controls: Flattened normalized control sequences, shape ``(N, 2H)``.
+        step: Frame counter.
+    """
+
+    controls: jnp.ndarray   # (N, 2H)
+    step: int               # scalar
+
+
+def _shift(controls: jnp.ndarray) -> jnp.ndarray:
+    """Shift every sequence one step left, repeating the last control.
+
+    Args:
+        controls: Control sequences, shape ``(N, 2H)``.
+
+    Returns:
+        Shifted sequences, shape ``(N, 2H)``.
+    """
+    return jnp.concatenate([controls[:, 2:], controls[:, -2:]], axis=1)
+
+
+def _initial_controls(config: PlannerConfig) -> jnp.ndarray:
+    """Neutral initial population: the all-zero control sequence.
+
+    Both planners start from the same neutral sequence, so the comparison
+    isolates the aggregation rule rather than the initialization.  The
+    zero sequence means "hold still"; the first planning round is what
+    introduces motion.
+
+    Args:
+        config: Planner configuration.
+
+    Returns:
+        Zeros, shape ``(N, 2H)``.
+    """
+    return jnp.zeros(
+        (config.n_particles, config.control_dim), dtype=jnp.float32,
+    )
+
+
+# ---------------------------------------------------------------------------
+# OT-MPC
+# ---------------------------------------------------------------------------
+
+
+class OTMPCPlanner:
+    """Rolling-horizon MPC whose sampling step is ETD.
+
+    Per frame: ``K`` calls to :func:`etd.step.step` (pooled score-free
+    proposals, balanced Sinkhorn, categorical resampling), then the first
+    control of the minimum-cost particle is executed.
+
+    Args:
+        config: Planner configuration.
+    """
+
+    def __init__(self, config: PlannerConfig):
+        self.config = config
+        self.etd_config = ETDConfig(
+            n_particles=config.n_particles,
+            n_iterations=config.n_iterations,
+            epsilon=config.epsilon,
+            proposal=ProposalConfig(
+                type="score_free",
+                count=config.n_proposals,
+                fdr=False,
+                sigma=config.sigma,
+            ),
+            cost=CostConfig(type="euclidean", normalize="median"),
+            coupling=CouplingConfig(
+                type="balanced",
+                iterations=config.sinkhorn_iterations,
+                tolerance=config.sinkhorn_tolerance,
+            ),
+            update=UpdateConfig(type="categorical", damping=config.damping),
+        )
+        self._plan = jax.jit(self._plan_impl)
+
+    # -- public API ---------------------------------------------------------
+
+    def reset(self, key: jax.Array, scenario: Scenario) -> PlannerState:
+        """Build the initial population.
+
+        Args:
+            key: JAX PRNG key (unused; the start is deterministic).
+            scenario: Problem definition (unused beyond the horizon).
+
+        Returns:
+            Fresh :class:`PlannerState`.
+        """
+        del key, scenario
+        return PlannerState(controls=_initial_controls(self.config), step=0)
+
+    def plan(
+        self,
+        key: jax.Array,
+        state: PlannerState,
+        scenario: Scenario,
+        start: jnp.ndarray,
+    ) -> tuple[jnp.ndarray, PlannerState, dict[str, jnp.ndarray]]:
+        """Plan one frame and return the control to execute.
+
+        Args:
+            key: JAX PRNG key (consumed).
+            state: Current population.
+            scenario: Problem definition.
+            start: Current vehicle state ``(x, y, yaw, v)``, shape ``(4,)``.
+
+        Returns:
+            Tuple ``(u0, new_state, info)`` where ``u0`` is the executed
+            normalized control ``(2,)`` and ``info`` holds diagnostics.
+        """
+        return self._plan(key, state, scenario, start)
+
+    # -- implementation -----------------------------------------------------
+
+    def _plan_impl(
+        self,
+        key: jax.Array,
+        state: PlannerState,
+        scenario: Scenario,
+        start: jnp.ndarray,
+    ) -> tuple[jnp.ndarray, PlannerState, dict[str, jnp.ndarray]]:
+        """Jitted body of :meth:`plan`."""
+        target = scenario.target(start, self.config.horizon)
+
+        # Warm start: continue from the shifted population.
+        etd_state = etd_init(
+            key, target, self.etd_config, init_positions=_shift(state.controls),
+        )
+
+        for _ in range(self.config.n_iterations):
+            key, sub = jax.random.split(key)
+            etd_state, _info = etd_step(sub, etd_state, target, self.etd_config)
+
+        costs = target.cost(etd_state.positions)      # (N,)
+        best = jnp.argmin(costs)
+
+        u0 = etd_state.positions[best, :2]
+        new_state = PlannerState(controls=etd_state.positions, step=state.step + 1)
+
+        info = {
+            "best_cost": costs[best],
+            "mean_cost": jnp.mean(costs),
+            "spread": jnp.std(costs),
+        }
+        return u0, new_state, info
+
+
+# ---------------------------------------------------------------------------
+# MPPI baseline
+# ---------------------------------------------------------------------------
+
+
+class MPPIPlanner:
+    """Rolling-horizon MPPI baseline with the same interface.
+
+    Identical to :class:`OTMPCPlanner` in every respect except the
+    per-particle aggregation: proposals are drawn per particle, weighted
+    by a relative-cost softmax, and combined by a **barycentric
+    (weighted mean)** update.  The population, sample budget, warm-start
+    shift, and argmin selection are shared, so the only difference
+    between the two planners is barycentric-mean vs categorical-resample.
+
+    The barycentric mean is the multimodality failure mode: when a
+    particle's samples straddle a symmetric obstacle with near-equal
+    weight, their mean points into the obstacle, so the updated particle
+    is worse than either sample.  The measured symptom is stalling short
+    of the obstacle rather than driving into it; see the module docstring
+    for the numbers.
+
+    Args:
+        config: Planner configuration.
+    """
+
+    def __init__(self, config: PlannerConfig):
+        self.config = config
+        self._plan = jax.jit(self._plan_impl)
+
+    def reset(self, key: jax.Array, scenario: Scenario) -> PlannerState:
+        """Build the initial population.
+
+        Args:
+            key: JAX PRNG key (unused; the start is deterministic).
+            scenario: Problem definition (unused beyond the horizon).
+
+        Returns:
+            Fresh :class:`PlannerState`.
+        """
+        del key, scenario
+        return PlannerState(controls=_initial_controls(self.config), step=0)
+
+    def plan(
+        self,
+        key: jax.Array,
+        state: PlannerState,
+        scenario: Scenario,
+        start: jnp.ndarray,
+    ) -> tuple[jnp.ndarray, PlannerState, dict[str, jnp.ndarray]]:
+        """Plan one frame and return the control to execute.
+
+        Args:
+            key: JAX PRNG key (consumed).
+            state: Current population.
+            scenario: Problem definition.
+            start: Current vehicle state ``(x, y, yaw, v)``, shape ``(4,)``.
+
+        Returns:
+            Tuple ``(u0, new_state, info)``.
+        """
+        return self._plan(key, state, scenario, start)
+
+    def _plan_impl(
+        self,
+        key: jax.Array,
+        state: PlannerState,
+        scenario: Scenario,
+        start: jnp.ndarray,
+    ) -> tuple[jnp.ndarray, PlannerState, dict[str, jnp.ndarray]]:
+        """Jitted body of :meth:`plan`."""
+        cfg = self.config
+        n, m, d = cfg.n_particles, cfg.n_proposals, cfg.control_dim
+        target = scenario.target(start, cfg.horizon)
+
+        controls = _shift(state.controls)          # (N, 2H)
+
+        for _ in range(cfg.n_iterations):
+            key, sub = jax.random.split(key)
+            noise = jax.random.normal(sub, (n, m, d))              # (N, M, 2H)
+            proposals = controls[:, None, :] + cfg.sigma * noise   # (N, M, 2H)
+
+            costs = target.cost(proposals.reshape(n * m, d)).reshape(n, m)
+            # Standard MPPI: relative costs, softmax weights, barycentric mean.
+            log_w = jax.nn.log_softmax(
+                -(costs - jnp.min(costs, axis=1, keepdims=True)) / cfg.temperature,
+                axis=1,
+            )
+            w = jnp.exp(log_w)                                     # (N, M)
+            controls = jnp.einsum("nm,nmd->nd", w, proposals)      # (N, 2H)
+
+        # Same selection rule as OT-MPC: execute the best particle.
+        costs = target.cost(controls)                              # (N,)
+        best = jnp.argmin(costs)
+        u0 = controls[best, :2]
+
+        new_state = PlannerState(controls=controls, step=state.step + 1)
+        info = {
+            "best_cost": costs[best],
+            "mean_cost": jnp.mean(costs),
+            "spread": jnp.std(costs),
+        }
+        return u0, new_state, info
+
+
+# ---------------------------------------------------------------------------
+# Closed-loop driver
+# ---------------------------------------------------------------------------
+
+
+class RolloutResult(NamedTuple):
+    """Outcome of a closed-loop simulation.
+
+    Every per-frame array has the same length ``T``: entry ``t`` describes
+    the state the control ``controls[t]`` was applied from.
+
+    Attributes:
+        states: Vehicle states the controls were applied from, ``(T, 4)``.
+        controls: Executed normalized controls, shape ``(T, 2)``.
+        costs: Running cost per executed step, shape ``(T,)``.
+        gaps: Minimum obstacle clearance per step, shape ``(T,)``.
+        times_ms: Wall-clock time per planning frame, shape ``(T,)``.
+        final_state: State after the last executed control, shape ``(4,)``.
+        reached: Whether the goal was reached.
+        collided: Whether any step penetrated an obstacle.
+    """
+
+    states: jnp.ndarray
+    controls: jnp.ndarray
+    costs: jnp.ndarray
+    gaps: jnp.ndarray
+    times_ms: jnp.ndarray
+    final_state: jnp.ndarray
+    reached: bool
+    collided: bool
+
+
+def run_closed_loop(
+    planner,
+    scenario: Scenario,
+    key: jax.Array,
+    max_frames: int = 200,
+) -> RolloutResult:
+    """Drive *planner* around *scenario* until arrival, collision, or timeout.
+
+    Args:
+        planner: :class:`OTMPCPlanner` or :class:`MPPIPlanner`.
+        scenario: Problem definition.
+        key: JAX PRNG key.
+        max_frames: Frame cap.
+
+    Returns:
+        A :class:`RolloutResult`.  Trailing arrays are trimmed to the
+        number of executed frames.
+    """
+    import time
+
+    state = planner.reset(key, scenario)
+    x = scenario.initial_state
+
+    states, controls, costs, gaps, times = [], [], [], [], []
+    reached = False
+    collided = False
+
+    for _ in range(max_frames):
+        key, sub = jax.random.split(key)
+        t0 = time.perf_counter()
+        u0, state, _ = planner.plan(sub, state, scenario, x)
+        u0 = jax.block_until_ready(u0)
+        times.append((time.perf_counter() - t0) * 1e3)
+
+        u0 = jnp.clip(u0, -1.0, 1.0)
+        gap = scenario.min_gap(x[:2])
+        states.append(x)
+        controls.append(u0)
+        costs.append(scenario.stage_cost(x, u0))
+        gaps.append(gap)
+
+        if gap < 0.0:
+            collided = True
+            break
+
+        x = scenario.model.step_state(x, u0)
+        if jnp.linalg.norm(x[:2] - scenario.goal) <= scenario.goal_tolerance:
+            reached = True
+            break
+
+    return RolloutResult(
+        states=jnp.stack(states),
+        controls=jnp.stack(controls),
+        costs=jnp.stack(costs),
+        gaps=jnp.stack(gaps),
+        times_ms=jnp.asarray(times),
+        final_state=x,
+        reached=reached,
+        collided=collided,
+    )
+
+
+__all__ = [
+    "MPPIPlanner",
+    "OTMPCPlanner",
+    "PlannerConfig",
+    "PlannerState",
+    "RolloutResult",
+    "run_closed_loop",
+]
