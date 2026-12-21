@@ -82,7 +82,7 @@ def summarize(results: list[RolloutResult]) -> dict:
         "collided": sum(1 for r in results if r.collided),
         "min_gap": min(float(jnp.min(r.gaps)) for r in results),
         "cost": sum(float(jnp.sum(r.costs)) for r in results) / n,
-        "ms": sum(float(jnp.mean(r.times_ms)) for r in results) / n,
+        "ms": float(jnp.median(jnp.concatenate([r.times_ms for r in results]))),
         "frames": sum(len(r.states) for r in results) / n,
     }
 
@@ -117,14 +117,21 @@ def print_table(rows: list[tuple[str, str, dict]]) -> None:
 
 def plot_results(
     results: dict[tuple[str, str], RolloutResult],
+    rows: list[tuple[str, str, dict]],
     path: str,
 ) -> None:
-    """Save the trajectory comparison figure (one representative seed).
+    """Save the trajectory comparison figure.
+
+    Trajectories come from one representative seed, but the legend reports
+    the aggregate success count so a single lucky or unlucky seed cannot
+    be read as the overall result.
 
     Args:
-        results: ``(scenario, planner) -> RolloutResult``.
+        results: ``(scenario, planner) -> RolloutResult`` for the seed plotted.
+        rows: Aggregate ``(scenario, planner, metrics)`` triples.
         path: Output image path.
     """
+    aggregate = {(s, p): m for s, p, m in rows}
     import matplotlib
 
     matplotlib.use("Agg")
@@ -167,10 +174,11 @@ def plot_results(
                 [scenario.initial_state[None], r.states, r.final_state[None]],
                 axis=0,
             )
+            m = aggregate[(name, planner)]
             ax.plot(
                 states[:, 0], states[:, 1], color=colors[planner], linewidth=1.8,
                 zorder=3,
-                label=f"{planner} ({'reach' if r.reached else 'stuck'})",
+                label=f"{planner}: {m['reached']}/{m['n']} reach (this seed)",
             )
 
         ax.set_title(name)
@@ -216,6 +224,11 @@ def main() -> None:
     for name in SCENARIOS:
         scenario = SCENARIOS[name]()
         for planner_name, planner in planners.items():
+            # Warm the JIT cache once so the first timed frame is not
+            # dominated by XLA compilation.
+            run_closed_loop(
+                planner, scenario, jax.random.key(args.seed), max_frames=1,
+            )
             outcomes = [
                 run_closed_loop(
                     planner, scenario, jax.random.key(args.seed + offset),
@@ -229,7 +242,7 @@ def main() -> None:
     print_table(rows)
 
     if not args.no_plot:
-        plot_results(results, args.out)
+        plot_results(results, rows, args.out)
 
 
 if __name__ == "__main__":

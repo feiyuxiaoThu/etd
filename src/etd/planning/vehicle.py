@@ -354,12 +354,21 @@ class Scenario:
     temperature: float = 5.0
     goal_tolerance: float = 0.4
 
-    def target(self, start: jnp.ndarray, horizon: int) -> VehiclePlanningTarget:
+    def target(
+        self,
+        start: jnp.ndarray,
+        horizon: int,
+        temperature: float | None = None,
+    ) -> VehiclePlanningTarget:
         """Build the planning target for the current state.
 
         Args:
             start: Current vehicle state, shape ``(4,)``.
             horizon: Rollout length *H*.
+            temperature: Target temperature.  ``None`` uses this
+                scenario's value.  The planners pass their own shared
+                ``PlannerConfig.temperature`` so that both see the same
+                landscape.
 
         Returns:
             The corresponding :class:`VehiclePlanningTarget`.
@@ -379,7 +388,7 @@ class Scenario:
             control_weight=self.control_weight,
             smooth_weight=self.smooth_weight,
             box_weight=self.box_weight,
-            temperature=self.temperature,
+            temperature=self.temperature if temperature is None else temperature,
         )
 
     def gaps(self, position: jnp.ndarray) -> jnp.ndarray:
@@ -403,6 +412,38 @@ class Scenario:
         if self.obstacles.shape[0] == 0:
             return jnp.asarray(jnp.inf)
         return jnp.min(self.gaps(position))
+
+    def swept_min_gap(
+        self,
+        state: jnp.ndarray,      # (4,)
+        u_norm: jnp.ndarray,     # (2,)
+        n_substeps: int = 5,
+    ) -> jnp.ndarray:            # scalar
+        """Smallest clearance along the segment a control sweeps out.
+
+        Checking only frame boundaries misses grazes: at ``dt = 0.1`` and
+        ``v_max = 2.0`` the vehicle moves up to 0.2 m between checks, and
+        a disc can clip an obstacle entirely between samples.  This
+        interpolates the straight segment between consecutive poses and
+        takes the minimum clearance over it.
+
+        Args:
+            state: State the control is applied from, shape ``(4,)``.
+            u_norm: Normalized control, shape ``(2,)``.
+            n_substeps: Number of interior samples, ``>= 1``.
+
+        Returns:
+            Minimum signed clearance over the segment, scalar.
+        """
+        if self.obstacles.shape[0] == 0:
+            return jnp.asarray(jnp.inf)
+        nxt = self.model.step_state(state, u_norm)
+        s = jnp.linspace(0.0, 1.0, n_substeps + 2)[:, None]      # (S, 1)
+        positions = state[:2] + s * (nxt[:2] - state[:2])        # (S, 2)
+        gaps = obstacle_gaps(
+            positions, self.obstacles, self.obstacle_radii, self.vehicle_radius,
+        )
+        return jnp.min(gaps)
 
     def stage_cost(
         self,

@@ -216,6 +216,30 @@ def test_target_is_a_pytree():
     assert jnp.array_equal(restored.goal, target.goal)
 
 
+def test_swept_min_gap_never_overestimates_clearance():
+    """The swept clearance is the minimum over the segment, not the start.
+
+    The closed-loop driver used to test clearance only at the frame
+    start, which reports a clear gap for the frame that actually drives
+    into the obstacle.  ``swept_min_gap`` covers the segment, so it is
+    bounded by both endpoint gaps.
+    """
+    scenario = make_scenario()
+    # One 0.2 m step: start 1.4 m from the obstacle centre (clear), end
+    # 1.2 m (inside the 1.3 m contact distance).
+    state = jnp.array([3.6, 0.0, 0.0, 2.0])
+    straight = jnp.array([1.0, 0.0])
+
+    start_gap = float(scenario.min_gap(state[:2]))
+    end_gap = float(scenario.min_gap(scenario.model.step_state(state, straight)[:2]))
+    swept_gap = float(scenario.swept_min_gap(state, straight))
+
+    assert start_gap > 0.0
+    assert end_gap < 0.0
+    assert swept_gap <= min(start_gap, end_gap) + 1e-6
+    assert swept_gap < 0.0
+
+
 def test_obstacle_gaps_sign():
     """Gaps are positive outside the contact distance and negative inside."""
     obstacles = jnp.array([[0.0, 0.0]])

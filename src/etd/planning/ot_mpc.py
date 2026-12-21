@@ -21,11 +21,12 @@ both share the warm-start shift below, so the aggregation rule is the
 only algorithmic difference.
 
 Why the rule matters: on a symmetric obstacle two control sequences that
-clear it on opposite sides have near-equal cost, and their arithmetic
-mean drives through it — :func:`tests.test_ot_mpc.
-test_bimodal_mean_collides_where_each_mode_clears` demonstrates this on
-the cost alone.  A barycentric update pulls every particle toward that
-mean; a categorical update does not.
+clear it on opposite sides have near-equal cost, while their arithmetic
+mean cuts through it — measured on the cost alone at a mid-course start,
+the left and right sequences have gaps of +0.40 m and +0.07 m and costs
+1638 and 1707, while their mean has gap -1.15 m and cost 5173.  A
+barycentric update pulls every particle toward that mean; a categorical
+update does not.
 
 Measured (``scripts/demo_ot_mpc_2d.py --n-seeds 8``, default config):
 OT-MPC reached the goal in 8/8 runs on both scenarios; MPPI in 3/8
@@ -34,11 +35,14 @@ short of the obstacle at minimum clearances of 0.04 m and 0.07 m against
 OT-MPC's 0.38 m and 0.40 m.  Stalling, not collision, is the observed
 barycentric failure mode here.
 
-Note on ``damping``: the categorical update blends the selected proposal
-with the previous particle (``damping=0.5`` by default) rather than
-replacing it.  Full replacement collapses the population onto one
-sequence and degrades planning, so the blend is load-bearing, not
-cosmetic.
+Note on ``damping``: the categorical update is
+``(1 - damping) * x + damping * y`` for the selected proposal ``y``, so
+at the default ``damping=0.5`` it is a half step toward a proposal, not
+a replacement.  Full replacement (``damping=1.0``) collapses the
+population onto a single sequence within a few frames (1 unique of 48
+after 3 frames) because the IS weight favours proposals near their own
+particle; the planner still reaches, but less reliably (3/6 vs 6/6 over
+6 seeds).  The blend is load-bearing, not cosmetic.
 
 Warm start: after each frame every particle's sequence is shifted left
 by one control step and the final control is repeated.
@@ -81,9 +85,13 @@ class PlannerConfig:
         epsilon: Sinkhorn regularization (OT-MPC only).
         sinkhorn_iterations: Sinkhorn iteration cap (OT-MPC only).
         sinkhorn_tolerance: Sinkhorn convergence tolerance (OT-MPC only).
-        damping: Update damping; 1.0 replaces the particle by the
-            selected proposal (OT-MPC only).
-        temperature: Softmax temperature for the MPPI weights.
+        damping: Categorical update damping (OT-MPC only).  The update
+            is ``(1 - damping) * x + damping * y`` for the selected
+            proposal ``y``; 1.0 replaces the particle outright.
+        temperature: Target temperature, used by **both** planners.  It
+            sets the ETD target's ``log_prob = -cost / temperature`` and
+            the MPPI softmax denominator, so one value tunes the shared
+            cost landscape rather than handicapping either planner.
     """
 
     horizon: int = 30
@@ -230,7 +238,9 @@ class OTMPCPlanner:
         start: jnp.ndarray,
     ) -> tuple[jnp.ndarray, PlannerState, dict[str, jnp.ndarray]]:
         """Jitted body of :meth:`plan`."""
-        target = scenario.target(start, self.config.horizon)
+        target = scenario.target(
+            start, self.config.horizon, temperature=self.config.temperature,
+        )
 
         # Warm start: continue from the shifted population.
         etd_state = etd_init(
@@ -328,7 +338,7 @@ class MPPIPlanner:
         """Jitted body of :meth:`plan`."""
         cfg = self.config
         n, m, d = cfg.n_particles, cfg.n_proposals, cfg.control_dim
-        target = scenario.target(start, cfg.horizon)
+        target = scenario.target(start, cfg.horizon, temperature=cfg.temperature)
 
         controls = _shift(state.controls)          # (N, 2H)
 
@@ -400,6 +410,9 @@ def run_closed_loop(
 ) -> RolloutResult:
     """Drive *planner* around *scenario* until arrival, collision, or timeout.
 
+    Collision is tested along the swept segment of every step, not only
+    at frame boundaries, so a graze between samples is still caught.
+
     Args:
         planner: :class:`OTMPCPlanner` or :class:`MPPIPlanner`.
         scenario: Problem definition.
@@ -409,6 +422,11 @@ def run_closed_loop(
     Returns:
         A :class:`RolloutResult`.  Trailing arrays are trimmed to the
         number of executed frames.
+
+    Note:
+        ``times_ms[0]`` includes XLA compilation on a cold cache.  Callers
+        that report timing should warm the planner first; the demo does
+        so and reports the median.
     """
     import time
 
@@ -427,7 +445,7 @@ def run_closed_loop(
         times.append((time.perf_counter() - t0) * 1e3)
 
         u0 = jnp.clip(u0, -1.0, 1.0)
-        gap = scenario.min_gap(x[:2])
+        gap = scenario.swept_min_gap(x, u0)
         states.append(x)
         controls.append(u0)
         costs.append(scenario.stage_cost(x, u0))
