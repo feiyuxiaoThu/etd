@@ -107,8 +107,8 @@ class OTMPCTrailerPostProcessSUT:
         ego_x: float,
         ego_y: float,
         ego_yaw: float,
-    ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
-        """Extract valid agents into fixed-shape ``(max_agents, ...)`` Ego-Local arrays."""
+    ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+        """Extract valid agents into fixed-shape ``(max_agents, ...)`` Ego-Local OBB arrays."""
         poses = np.asarray(obs.agents_pose, dtype=np.float32)
         vels = np.asarray(obs.agents_vel, dtype=np.float32)
         sizes = np.asarray(obs.agents_size, dtype=np.float32)
@@ -118,11 +118,12 @@ class OTMPCTrailerPostProcessSUT:
         obs_xy = np.full((k_cap, 2), 1e4, dtype=np.float32)
         obs_r = np.zeros((k_cap,), dtype=np.float32)
         obs_v = np.zeros((k_cap, 2), dtype=np.float32)
+        obs_yaw = np.zeros((k_cap,), dtype=np.float32)
+        obs_size = np.zeros((k_cap, 2), dtype=np.float32)
 
         if poses.shape[0] > 0 and np.any(valid):
             idx = np.flatnonzero(valid)
             local_xy = points_world_to_ego(poses[idx, :2], ego_x, ego_y, ego_yaw)
-            # Keep closest max_agents obstacles to ego.
             dists = np.linalg.norm(local_xy, axis=-1)
             order = np.argsort(dists)[:k_cap]
             sel = idx[order]
@@ -130,10 +131,16 @@ class OTMPCTrailerPostProcessSUT:
 
             obs_xy[:n_sel] = local_xy[order]
             obs_v[:n_sel] = vec_world_to_ego(vels[sel, :2], ego_yaw)
-            # Equivalent bounding disc radius from agent (length, width).
-            obs_r[:n_sel] = 0.5 * np.hypot(sizes[sel, 0], sizes[sel, 1])
+            obs_yaw[:n_sel] = wrap_angle_np(poses[sel, 2] - ego_yaw).astype(np.float32)
+            obs_size[:n_sel] = np.maximum(sizes[sel, :2], 0.3)
 
-        return jnp.asarray(obs_xy), jnp.asarray(obs_r), jnp.asarray(obs_v)
+        return (
+            jnp.asarray(obs_xy),
+            jnp.asarray(obs_r),
+            jnp.asarray(obs_v),
+            jnp.asarray(obs_yaw),
+            jnp.asarray(obs_size),
+        )
 
     def step(self, obs: Any) -> Any:
         """Run upstream SUT then refine its ENU trajectory with 49t trailer OT-MPC."""
@@ -158,13 +165,15 @@ class OTMPCTrailerPostProcessSUT:
             [0.0, 0.0, 0.0, ego_v, ego_a, ego_steer, tr_yaw_local],
             dtype=jnp.float32,
         )
-        obs_xy, obs_r, obs_v = self._build_local_obstacles(obs, ego_x, ego_y, ego_yaw)
+        obs_xy, obs_r, obs_v, obs_yaw, obs_size = self._build_local_obstacles(
+            obs, ego_x, ego_y, ego_yaw,
+        )
 
-        cruise_v = max(ego_v, 8.0)
+        cruise_v = max(ego_v, 0.0)
         up_pts = np.asarray(upstream_traj.points_enu, dtype=np.float32)
         up_times = np.asarray(upstream_traj.rel_times_s, dtype=np.float32)
         if up_pts.shape[0] > 0:
-            cruise_v = max(float(np.nanmedian(up_pts[:, 3])), 4.0)
+            cruise_v = max(float(np.nanmedian(up_pts[:, 3])), 0.0)
 
         scenario = TruckScenario(
             initial_state=ego_local,
@@ -174,7 +183,11 @@ class OTMPCTrailerPostProcessSUT:
             obstacles=obs_xy,
             obstacle_radii=obs_r,
             obstacle_velocities=obs_v,
+            obstacle_yaws=obs_yaw,
+            obstacle_sizes=obs_size,
             model=self.model,
+            safe_margin=0.5,
+            prior_weight=1.0,
         )
 
         if self._planner_state is None:

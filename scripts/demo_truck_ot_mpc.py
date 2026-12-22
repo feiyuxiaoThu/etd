@@ -40,8 +40,10 @@ def summarize(results: list[TruckRolloutResult]) -> dict:
         "n": n,
         "reached": sum(1 for r in results if r.reached),
         "collided": sum(1 for r in results if r.collided),
+        "trl_coll": sum(1 for r in results if r.trailer_collided),
         "road_viol": sum(1 for r in results if r.road_violated),
-        "min_gap": min(float(jnp.min(r.gaps)) for r in results),
+        "trc_gap": min(float(jnp.min(r.tractor_gaps)) for r in results),
+        "trl_gap": min(float(jnp.min(r.trailer_gaps)) for r in results),
         "max_alat": max(float(jnp.max(r.lat_accels)) for r in results),
         "max_hitch": max(float(jnp.max(r.hitch_angles_deg)) for r in results),
         "mrm": sum(r.mrm_frames for r in results) / n,
@@ -52,8 +54,8 @@ def summarize(results: list[TruckRolloutResult]) -> dict:
 
 def print_table(rows: list[tuple[str, str, dict]]) -> None:
     header = (
-        f"{'scenario':<10} {'planner':<11} {'reach':>6} {'coll':>5} {'dac_v':>5} "
-        f"{'min_gap':>8} {'alat':>6} {'hitch°':>7} {'mrm':>5} {'ms/fr':>7} {'frames':>7}"
+        f"{'scenario':<10} {'planner':<11} {'reach':>6} {'coll':>5} {'trl_c':>5} "
+        f"{'trc_g':>6} {'trl_g':>6} {'alat':>6} {'hitch°':>7} {'mrm':>5} {'ms/fr':>7} {'fr':>5}"
     )
     print()
     print(header)
@@ -62,9 +64,9 @@ def print_table(rows: list[tuple[str, str, dict]]) -> None:
         print(
             f"{scen:<10} {planner:<11} "
             f"{m['reached']:>3d}/{m['n']:<2d} {m['collided']:>2d}/{m['n']:<2d} "
-            f"{m['road_viol']:>2d}/{m['n']:<2d} "
-            f"{m['min_gap']:>8.2f} {m['max_alat']:>6.2f} {m['max_hitch']:>7.1f} "
-            f"{m['mrm']:>5.1f} {m['ms']:>7.1f} {m['frames']:>7.1f}"
+            f"{m['trl_coll']:>2d}/{m['n']:<2d} "
+            f"{m['trc_gap']:>6.2f} {m['trl_gap']:>6.2f} {m['max_alat']:>6.2f} "
+            f"{m['max_hitch']:>7.1f} {m['mrm']:>5.1f} {m['ms']:>7.1f} {m['frames']:>5.1f}"
         )
     print()
 
@@ -107,8 +109,18 @@ def plot_results(
         vel = scen.resolved_velocities
         for k in range(scen.obstacles.shape[0]):
             c = (float(scen.obstacles[k, 0]), float(scen.obstacles[k, 1]))
-            r = float(scen.obstacle_radii[k])
-            ax.add_patch(plt.Circle(c, r, color="0.72", zorder=1))
+            if scen.obstacle_sizes is not None:
+                lw = (float(scen.obstacle_sizes[k, 0]), float(scen.obstacle_sizes[k, 1]))
+                ax.add_patch(
+                    plt.Rectangle(
+                        (c[0] - 0.5 * lw[0], c[1] - 0.5 * lw[1]),
+                        lw[0], lw[1],
+                        color="0.72", zorder=1,
+                    )
+                )
+            else:
+                r = float(scen.obstacle_radii[k])
+                ax.add_patch(plt.Circle(c, r, color="0.72", zorder=1))
             vx, vy = float(vel[k, 0]), float(vel[k, 1])
             if abs(vx) + abs(vy) > 1e-6:
                 ax.annotate(

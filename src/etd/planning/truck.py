@@ -317,8 +317,19 @@ class TruckScenario:
         n_substeps: int = 5,
     ) -> jnp.ndarray:
         """Minimum swept 8-disc (tractor+trailer) clearance against moving obstacles."""
+        t_gap, tr_gap = self.swept_tractor_trailer_gaps(state, u_norm, n_substeps=n_substeps)
+        return jnp.minimum(t_gap, tr_gap)
+
+    def swept_tractor_trailer_gaps(
+        self,
+        state: jnp.ndarray,
+        u_norm: jnp.ndarray,
+        n_substeps: int = 5,
+    ) -> tuple[jnp.ndarray, jnp.ndarray]:
+        """Separate minimum swept clearances for tractor (3 discs) and trailer (5 discs)."""
         if self.obstacles.shape[0] == 0:
-            return jnp.asarray(jnp.inf)
+            inf = jnp.asarray(jnp.inf)
+            return inf, inf
         nxt = self.model.step_state(state, u_norm)
         s = jnp.linspace(0.0, 1.0, n_substeps + 2)  # (S,)
         pos = state[:2] + s[:, None] * (nxt[:2] - state[:2])  # (S, 2)
@@ -330,9 +341,24 @@ class TruckScenario:
             + (s * self.model.dt)[:, None, None]
             * self.resolved_velocities[None, :, :]
         )  # (S, K, 2)
-        dist = jnp.linalg.norm(discs[:, :, None, :] - obs[:, None, :, :], axis=-1)  # (S, 8, K)
-        radii = self.model.disc_radii[None, :, None] + self.obstacle_radii[None, None, :]
-        return jnp.min(dist - radii)
+        diff = discs[:, :, None, :] - obs[:, None, :, :]  # (S, 8, K, 2)
+        if self.obstacle_sizes is not None and self.obstacle_yaws is not None:
+            c_o = jnp.cos(self.obstacle_yaws)[None, None, :]  # (1, 1, K)
+            s_o = jnp.sin(self.obstacle_yaws)[None, None, :]
+            lx = diff[..., 0] * c_o + diff[..., 1] * s_o
+            ly = -diff[..., 0] * s_o + diff[..., 1] * c_o
+            hx = 0.5 * self.obstacle_sizes[None, None, :, 0]
+            hy = 0.5 * self.obstacle_sizes[None, None, :, 1]
+            qx = jnp.abs(lx) - hx
+            qy = jnp.abs(ly) - hy
+            outside = jnp.hypot(jnp.maximum(qx, 0.0), jnp.maximum(qy, 0.0))
+            inside = jnp.minimum(jnp.maximum(qx, qy), 0.0)
+            gaps = (outside + inside) - self.model.disc_radii[None, :, None]
+        else:
+            dist = jnp.linalg.norm(diff, axis=-1)  # (S, 8, K)
+            radii = self.model.disc_radii[None, :, None] + self.obstacle_radii[None, None, :]
+            gaps = dist - radii
+        return jnp.min(gaps[:, :3, :]), jnp.min(gaps[:, 3:, :])
 
     def evaluate_knots(
         self,
@@ -855,6 +881,8 @@ class TruckRolloutResult(NamedTuple):
     states: jnp.ndarray               # (T, 7)
     controls: jnp.ndarray             # (T, 2)
     gaps: jnp.ndarray                 # (T,)
+    tractor_gaps: jnp.ndarray         # (T,)
+    trailer_gaps: jnp.ndarray         # (T,)
     road_margins: jnp.ndarray         # (T,)
     lat_accels: jnp.ndarray           # (T,)
     hitch_angles_deg: jnp.ndarray     # (T,)
@@ -862,6 +890,7 @@ class TruckRolloutResult(NamedTuple):
     final_state: jnp.ndarray          # (7,)
     reached: bool
     collided: bool
+    trailer_collided: bool
     road_violated: bool
     jackknifed: bool
     mrm_frames: int
@@ -882,11 +911,11 @@ def run_truck_closed_loop(
     ego = cur_scen.initial_state
     basis = planner.basis
 
-    states, controls, gaps, road_margins, lat_accels, hitches, times, obs_hist = (
-        [], [], [], [], [], [], [], [],
-    )
+    states, controls, gaps, trc_gaps, trl_gaps = [], [], [], [], []
+    road_margins, lat_accels, hitches, times, obs_hist = [], [], [], [], []
     reached = False
     collided = False
+    trailer_collided = False
     road_violated = False
     jackknifed = False
     mrm_frames = 0
@@ -901,7 +930,8 @@ def run_truck_closed_loop(
         times.append((time.perf_counter() - t0) * 1e3)
 
         u0 = jnp.clip(u0, -1.0, 1.0)
-        gap = cur_scen.swept_min_gap(ego, u0)
+        t_gap, tr_gap = cur_scen.swept_tractor_trailer_gaps(ego, u0)
+        gap = jnp.minimum(t_gap, tr_gap)
         rm = cur_scen.road_margin(ego)
         a_lat = jnp.abs(cur_scen.model.lateral_accel(ego[3], ego[5]))
         hitch_rad = jnp.abs(wrap_angle(ego[2] - ego[6]))
@@ -909,6 +939,8 @@ def run_truck_closed_loop(
         states.append(ego)
         controls.append(u0)
         gaps.append(gap)
+        trc_gaps.append(t_gap)
+        trl_gaps.append(tr_gap)
         road_margins.append(rm)
         lat_accels.append(a_lat)
         hitches.append(jnp.rad2deg(hitch_rad))
@@ -918,6 +950,8 @@ def run_truck_closed_loop(
 
         if float(gap) < 0.0:
             collided = True
+            if float(tr_gap) < 0.0:
+                trailer_collided = True
             break
         if float(rm) < 0.0:
             road_violated = True
@@ -934,6 +968,8 @@ def run_truck_closed_loop(
         states=jnp.stack(states),
         controls=jnp.stack(controls),
         gaps=jnp.stack(gaps),
+        tractor_gaps=jnp.stack(trc_gaps),
+        trailer_gaps=jnp.stack(trl_gaps),
         road_margins=jnp.stack(road_margins),
         lat_accels=jnp.stack(lat_accels),
         hitch_angles_deg=jnp.stack(hitches),
@@ -941,6 +977,7 @@ def run_truck_closed_loop(
         final_state=ego,
         reached=reached,
         collided=collided,
+        trailer_collided=trailer_collided,
         road_violated=road_violated,
         jackknifed=jackknifed,
         mrm_frames=mrm_frames,
@@ -954,73 +991,125 @@ def run_truck_closed_loop(
 
 
 def slow_lead_overtake_scenario() -> TruckScenario:
-    """Slow truck ahead + right-lane blocker; 13m trailer must clear left overtake."""
+    """3-lane (3.75m) highway: slow 12m truck ahead + right-lane car; left overtake open."""
     return TruckScenario(
         initial_state=jnp.array([0.0, 0.0, 0.0, 11.0, 0.0, 0.0, 0.0]),
-        goal_x=90.0,
+        goal_x=95.0,
         target_lane_y=0.0,
-        cruise_speed=12.0,
-        lane_y_min=-5.75,
-        lane_y_max=5.75,
+        cruise_speed=12.5,
+        lane_y_min=-5.625,
+        lane_y_max=5.625,
         obstacles=jnp.array([
-            [26.0, 0.0],
-            [32.0, -3.6],
-            [68.0, 3.5],
+            [28.0, 0.0],     # slow 12m lead truck in ego lane
+            [32.0, -3.75],   # right-lane passenger car blocking right pass
+            [78.0, 3.75],    # distant left-lane car requiring timely return
         ]),
-        obstacle_radii=jnp.array([1.3, 1.2, 1.2]),
+        obstacle_radii=jnp.zeros((3,), dtype=jnp.float32),
         obstacle_velocities=jnp.array([
             [4.5, 0.0],
             [7.0, 0.0],
-            [6.0, 0.0],
+            [6.5, 0.0],
         ]),
+        obstacle_yaws=jnp.array([0.0, 0.0, 0.0]),
+        obstacle_sizes=jnp.array([
+            [11.0, 2.55],
+            [4.8, 2.0],
+            [4.8, 2.0],
+        ]),
+        safe_margin=0.5,
+        speed_weight=1.5,
     )
 
 
 def cut_in_avoidance_scenario() -> TruckScenario:
-    """Adjacent vehicle cuts into ego lane; 49t braking lag + trailer envelope tested."""
+    """Adjacent passenger car cuts aggressively into ego lane; 49t brake lag + OBB tested."""
     return TruckScenario(
         initial_state=jnp.array([0.0, 0.0, 0.0, 11.5, 0.0, 0.0, 0.0]),
-        goal_x=90.0,
+        goal_x=95.0,
         target_lane_y=0.0,
         cruise_speed=12.0,
-        lane_y_min=-5.75,
-        lane_y_max=5.75,
+        lane_y_min=-5.625,
+        lane_y_max=5.625,
         obstacles=jnp.array([
-            [22.0, 3.5],
-            [52.0, -0.2],
-            [56.0, 3.6],
+            [24.0, 3.75],    # aggressive cut-in car from left lane
+            [56.0, -0.1],    # slower downstream truck in center lane
+            [60.0, 3.75],    # left-lane car alongside downstream truck
         ]),
-        obstacle_radii=jnp.array([1.2, 1.3, 1.2]),
+        obstacle_radii=jnp.zeros((3,), dtype=jnp.float32),
         obstacle_velocities=jnp.array([
             [6.0, -1.05],
             [5.5, 0.0],
             [6.5, 0.0],
         ]),
+        obstacle_yaws=jnp.array([-0.15, 0.0, 0.0]),
+        obstacle_sizes=jnp.array([
+            [4.8, 2.0],
+            [9.0, 2.5],
+            [4.8, 2.0],
+        ]),
+        safe_margin=0.5,
+        speed_weight=1.2,
     )
 
 
 def tight_workzone_scenario() -> TruckScenario:
-    """Stalled hazard + narrowed workzone testing 13m trailer inner-wheel off-tracking."""
+    """Stalled box-truck + workzone barriers testing 13m trailer inner-wheel off-tracking."""
     return TruckScenario(
         initial_state=jnp.array([0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0]),
-        goal_x=90.0,
+        goal_x=95.0,
         target_lane_y=0.0,
         cruise_speed=10.5,
-        lane_y_min=-5.75,
-        lane_y_max=5.75,
+        lane_y_min=-5.625,
+        lane_y_max=5.625,
         obstacles=jnp.array([
-            [25.0, 0.0],
-            [46.0, 3.5],
-            [46.0, -3.6],
-            [68.0, -0.3],
+            [26.0, 0.0],     # stalled box truck dead center
+            [48.0, 3.9],     # left workzone barrier
+            [48.0, -3.9],    # right workzone barrier
+            [72.0, -0.2],    # moving service truck ahead
         ]),
-        obstacle_radii=jnp.array([1.3, 1.1, 1.1, 1.2]),
+        obstacle_radii=jnp.zeros((4,), dtype=jnp.float32),
         obstacle_velocities=jnp.array([
             [0.0, 0.0],
             [0.0, 0.0],
             [0.0, 0.0],
             [4.0, 0.0],
         ]),
+        obstacle_yaws=jnp.array([0.0, 0.0, 0.0, 0.0]),
+        obstacle_sizes=jnp.array([
+            [6.5, 2.4],
+            [4.0, 1.2],
+            [4.0, 1.2],
+            [7.0, 2.4],
+        ]),
+        safe_margin=0.5,
+        speed_weight=1.2,
+    )
+
+
+def trailer_swept_chicane_scenario() -> TruckScenario:
+    """Tight alternating highway chicane where tractor-only E2E clips the 13m trailer."""
+    return TruckScenario(
+        initial_state=jnp.array([0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0]),
+        goal_x=95.0,
+        target_lane_y=0.0,
+        cruise_speed=10.5,
+        lane_y_min=-5.625,
+        lane_y_max=5.625,
+        obstacles=jnp.array([
+            [26.0, -1.6],    # right-side workzone truck forcing left swing
+            [46.0, 1.8],     # left-side barrier forcing right return (trailer sweep trap!)
+            [68.0, -1.6],    # second right-side hazard
+        ]),
+        obstacle_radii=jnp.zeros((3,), dtype=jnp.float32),
+        obstacle_velocities=jnp.zeros((3, 2), dtype=jnp.float32),
+        obstacle_yaws=jnp.array([0.0, 0.0, 0.0]),
+        obstacle_sizes=jnp.array([
+            [7.5, 2.5],
+            [6.0, 2.2],
+            [7.5, 2.5],
+        ]),
+        safe_margin=0.5,
+        speed_weight=1.2,
     )
 
 
@@ -1028,6 +1117,7 @@ TRUCK_SCENARIOS: dict[str, Callable[[], TruckScenario]] = {
     "overtake": slow_lead_overtake_scenario,
     "cut_in": cut_in_avoidance_scenario,
     "workzone": tight_workzone_scenario,
+    "chicane": trailer_swept_chicane_scenario,
 }
 
 __all__ = [
