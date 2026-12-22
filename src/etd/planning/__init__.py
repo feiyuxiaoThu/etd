@@ -20,6 +20,14 @@ from etd.planning.ot_mpc import (
     RolloutResult,
     run_closed_loop,
 )
+from etd.planning.scenarios import (
+    SCENARIOS,
+    dense_clutter_scenario,
+    dynamic_crossing_scenario,
+    multi_scenario,
+    narrow_corridor_scenario,
+    symmetric_scenario,
+)
 from etd.planning.vehicle import (
     Scenario,
     VehicleModel,
@@ -33,9 +41,15 @@ __all__ = [
     "PlannerConfig",
     "PlannerState",
     "RolloutResult",
+    "SCENARIOS",
     "Scenario",
     "VehicleModel",
     "VehiclePlanningTarget",
+    "dense_clutter_scenario",
+    "dynamic_crossing_scenario",
+    "multi_scenario",
+    "narrow_corridor_scenario",
     "obstacle_gaps",
     "run_closed_loop",
+    "symmetric_scenario",
 ]

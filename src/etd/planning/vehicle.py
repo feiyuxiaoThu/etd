@@ -28,7 +28,7 @@ usable as a ``jax.jit`` / ``lax.scan`` argument.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
 import jax
@@ -130,17 +130,19 @@ class VehicleModel(NamedTuple):
 
 def obstacle_gaps(
     positions: jnp.ndarray,       # (..., 2)
-    obstacles: jnp.ndarray,       # (K, 2)
+    obstacles: jnp.ndarray,       # (..., K, 2) or (K, 2)
     radii: jnp.ndarray,           # (K,)
     vehicle_radius: float,
 ) -> jnp.ndarray:                 # (..., K)
     """Signed clearance between the vehicle disc and each obstacle.
 
     Positive values are clearance, negative values are penetration.
+    Supports both static ``(K, 2)`` and time-varying ``(..., K, 2)``
+    obstacle center arrays broadcastable against ``positions[..., None, :]``.
 
     Args:
         positions: Vehicle centers, shape ``(..., 2)``.
-        obstacles: Obstacle centers, shape ``(K, 2)``.
+        obstacles: Obstacle centers, shape ``(K, 2)`` or ``(..., K, 2)``.
         radii: Obstacle radii, shape ``(K,)``.
         vehicle_radius: Vehicle disc radius.
 
@@ -190,6 +192,7 @@ class VehiclePlanningTarget:
     obstacle_radii: jnp.ndarray = field(
         default_factory=lambda: jnp.zeros((0,), dtype=jnp.float32),
     )
+    obstacle_velocities: jnp.ndarray | None = None
     horizon: int = 30
     model: VehicleModel = VehicleModel()
     vehicle_radius: float = 0.3
@@ -206,6 +209,21 @@ class VehiclePlanningTarget:
     def dim(self) -> int:
         """Dimension of the control-sequence space, ``2 * horizon``."""
         return 2 * self.horizon
+
+    @property
+    def resolved_velocities(self) -> jnp.ndarray:
+        """Obstacle velocities, defaulting to zeros with shape ``(K, 2)``."""
+        if self.obstacle_velocities is None:
+            return jnp.zeros_like(self.obstacles)
+        return self.obstacle_velocities
+
+    def obstacle_positions_over_horizon(self) -> jnp.ndarray:
+        """Predicted obstacle centers at each rollout step, shape ``(H, K, 2)``."""
+        t = (
+            jnp.arange(1, self.horizon + 1, dtype=self.obstacles.dtype)
+            * self.model.dt
+        )[:, None, None]  # (H, 1, 1)
+        return self.obstacles[None, :, :] + t * self.resolved_velocities[None, :, :]
 
     def rollout_sequences(
         self, controls: jnp.ndarray,   # (N, 2H)
@@ -245,8 +263,9 @@ class VehiclePlanningTarget:
         tracking = jnp.sum(d_goal ** 2, axis=1) * self.goal_weight
         terminal = d_goal[:, -1] ** 2 * self.terminal_weight
 
+        obs_traj = self.obstacle_positions_over_horizon()            # (H, K, 2)
         gaps = obstacle_gaps(
-            pos, self.obstacles, self.obstacle_radii, self.vehicle_radius,
+            pos, obs_traj[None, :, :, :], self.obstacle_radii, self.vehicle_radius,
         )                                                            # (N, H, K)
         intrusion = jnp.maximum(self.safe_margin - gaps, 0.0)
         obstacle_cost = jnp.sum(intrusion ** 2, axis=(1, 2)) * self.obstacle_weight
@@ -295,7 +314,7 @@ class VehiclePlanningTarget:
 jax.tree_util.register_dataclass(
     VehiclePlanningTarget,
     data_fields=[
-        "start", "goal", "obstacles", "obstacle_radii",
+        "start", "goal", "obstacles", "obstacle_radii", "obstacle_velocities",
         "vehicle_radius", "safe_margin", "goal_weight", "terminal_weight",
         "obstacle_weight", "control_weight", "smooth_weight", "box_weight",
         "temperature",
@@ -342,6 +361,7 @@ class Scenario:
     obstacle_radii: jnp.ndarray = field(
         default_factory=lambda: jnp.zeros((0,), dtype=jnp.float32),
     )
+    obstacle_velocities: jnp.ndarray | None = None
     model: VehicleModel = VehicleModel()
     vehicle_radius: float = 0.3
     safe_margin: float = 0.5
@@ -353,6 +373,35 @@ class Scenario:
     box_weight: float = 100.0
     temperature: float = 5.0
     goal_tolerance: float = 0.4
+
+    @property
+    def resolved_velocities(self) -> jnp.ndarray:
+        """Obstacle velocities, defaulting to zeros with shape ``(K, 2)``."""
+        if self.obstacle_velocities is None:
+            return jnp.zeros_like(self.obstacles)
+        return self.obstacle_velocities
+
+    @property
+    def has_dynamic_obstacles(self) -> bool:
+        """Whether any obstacle has non-zero velocity."""
+        return self.obstacle_velocities is not None
+
+    def advance_obstacles(self, dt: float | None = None) -> Scenario:
+        """Return a copy of the scenario with obstacles stepped by *dt*.
+
+        Args:
+            dt: Time increment in seconds.  Defaults to ``self.model.dt``.
+
+        Returns:
+            Updated :class:`Scenario` with shifted ``obstacles``.
+        """
+        if self.obstacle_velocities is None or self.obstacles.shape[0] == 0:
+            return self
+        step_dt = self.model.dt if dt is None else dt
+        return replace(
+            self,
+            obstacles=self.obstacles + step_dt * self.obstacle_velocities,
+        )
 
     def target(
         self,
@@ -378,6 +427,7 @@ class Scenario:
             goal=self.goal,
             obstacles=self.obstacles,
             obstacle_radii=self.obstacle_radii,
+            obstacle_velocities=self.resolved_velocities,
             horizon=horizon,
             model=self.model,
             vehicle_radius=self.vehicle_radius,
@@ -438,10 +488,14 @@ class Scenario:
         if self.obstacles.shape[0] == 0:
             return jnp.asarray(jnp.inf)
         nxt = self.model.step_state(state, u_norm)
-        s = jnp.linspace(0.0, 1.0, n_substeps + 2)[:, None]      # (S, 1)
-        positions = state[:2] + s * (nxt[:2] - state[:2])        # (S, 2)
+        s = jnp.linspace(0.0, 1.0, n_substeps + 2)               # (S,)
+        positions = state[:2] + s[:, None] * (nxt[:2] - state[:2])  # (S, 2)
+        obs_pos = (
+            self.obstacles[None, :, :]
+            + (s * self.model.dt)[:, None, None] * self.resolved_velocities[None, :, :]
+        )                                                        # (S, K, 2)
         gaps = obstacle_gaps(
-            positions, self.obstacles, self.obstacle_radii, self.vehicle_radius,
+            positions, obs_pos, self.obstacle_radii, self.vehicle_radius,
         )
         return jnp.min(gaps)
 
@@ -474,6 +528,7 @@ jax.tree_util.register_dataclass(
     Scenario,
     data_fields=[
         "initial_state", "goal", "obstacles", "obstacle_radii",
+        "obstacle_velocities",
         "vehicle_radius", "safe_margin", "goal_weight", "terminal_weight",
         "obstacle_weight", "control_weight", "smooth_weight", "box_weight",
         "temperature", "goal_tolerance",

@@ -20,6 +20,12 @@ from etd.planning.ot_mpc import (
     _shift,
     run_closed_loop,
 )
+from etd.planning.scenarios import (
+    SCENARIOS,
+    dense_clutter_scenario,
+    dynamic_crossing_scenario,
+    narrow_corridor_scenario,
+)
 from etd.planning.vehicle import (
     Scenario,
     VehicleModel,
@@ -385,3 +391,120 @@ def test_planners_never_exceed_control_bounds(planner_cls):
     )
 
     assert jnp.all(jnp.abs(result.controls) <= 1.0 + 1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Dynamic obstacles & complex scenarios
+# ---------------------------------------------------------------------------
+
+
+def test_dynamic_obstacle_prediction_and_advance():
+    """Obstacle velocities advance in rollout prediction and closed-loop step."""
+    scen = Scenario(
+        initial_state=jnp.array([0.0, 0.0, 0.0, 0.0]),
+        goal=jnp.array([10.0, 0.0]),
+        obstacles=jnp.array([[5.0, -1.0]]),
+        obstacle_radii=jnp.array([0.5]),
+        obstacle_velocities=jnp.array([[0.0, 1.0]]),
+    )
+    target = scen.target(scen.initial_state, horizon=10)
+    obs_traj = target.obstacle_positions_over_horizon()
+
+    assert obs_traj.shape == (10, 1, 2)
+    # After 10 steps at dt=0.1 and vy=1.0, y moves from -1.0 to 0.0.
+    assert jnp.allclose(obs_traj[-1, 0], jnp.array([5.0, 0.0]), atol=1e-5)
+
+    next_scen = scen.advance_obstacles()
+    assert jnp.allclose(next_scen.obstacles[0], jnp.array([5.0, -0.9]), atol=1e-5)
+
+
+def test_swept_min_gap_accounts_for_moving_obstacle():
+    """Swept clearance catches a mid-step crossing with a moving obstacle."""
+    # Vehicle moves from (0, 0) to (0.2, 0); obstacle moves from (0.2, 0.9)
+    # to (0.0, -0.9) across the midpoint (0.1, 0.0) at s=0.5.
+    scen = Scenario(
+        initial_state=jnp.array([0.0, 0.0, 0.0, 2.0]),
+        goal=jnp.array([5.0, 0.0]),
+        obstacles=jnp.array([[0.2, 0.9]]),
+        obstacle_radii=jnp.array([0.3]),
+        obstacle_velocities=jnp.array([[-2.0, -18.0]]),
+        vehicle_radius=0.3,
+    )
+    u = jnp.array([0.0, 0.0])
+    start_gap = float(scen.min_gap(scen.initial_state[:2]))
+    end_gap = float(
+        scen.advance_obstacles().min_gap(
+            scen.model.step_state(scen.initial_state, u)[:2]
+        )
+    )
+    swept = float(scen.swept_min_gap(scen.initial_state, u, n_substeps=9))
+
+    assert start_gap > 0.0
+    assert end_gap > 0.0
+    assert swept < 0.0
+
+
+def test_closed_loop_advances_dynamic_obstacles():
+    """run_closed_loop records moving obstacle centers at each frame."""
+    scen = dynamic_crossing_scenario()
+    result = run_closed_loop(
+        OTMPCPlanner(FAST_CONFIG), scen, jax.random.key(0), max_frames=10,
+    )
+
+    assert result.obstacle_positions.shape[0] == result.states.shape[0]
+    assert result.obstacle_positions.shape[1:] == scen.obstacles.shape
+    if result.states.shape[0] >= 2:
+        delta = result.obstacle_positions[1] - result.obstacle_positions[0]
+        assert jnp.allclose(delta, scen.model.dt * scen.resolved_velocities, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# ETD variants
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "variant_kw",
+    [
+        dict(coupling_type="unbalanced", coupling_rho=2.0),
+        dict(epsilon=0.25, epsilon_end=0.03),
+        dict(mutation_steps=2, mutation_stepsize=0.05),
+        dict(update_type="barycentric"),
+    ],
+)
+def test_otmpc_etd_variants_plan_cleanly(variant_kw):
+    """Unbalanced, annealed, RWM-mutated, and barycentric variants all run."""
+    cfg = PlannerConfig(
+        horizon=20, n_particles=24, n_proposals=6, n_iterations=2, **variant_kw,
+    )
+    scen = make_scenario()
+    planner = OTMPCPlanner(cfg)
+    state = planner.reset(jax.random.key(0), scen)
+
+    u0, new_state, info = planner.plan(
+        jax.random.key(1), state, scen, scen.initial_state,
+    )
+
+    assert u0.shape == (2,)
+    assert jnp.all(jnp.isfinite(u0))
+    assert jnp.all(jnp.isfinite(new_state.controls))
+    assert jnp.isfinite(info["coupling_ess"])
+    if variant_kw.get("mutation_steps", 0) > 0:
+        assert "mutation_acceptance_rate" in info
+        assert 0.0 <= float(info["mutation_acceptance_rate"]) <= 1.0
+
+
+@pytest.mark.parametrize(
+    "scen_fn",
+    [narrow_corridor_scenario, dense_clutter_scenario, dynamic_crossing_scenario],
+)
+def test_complex_scenarios_run_without_nan(scen_fn):
+    """New benchmark scenarios execute cleanly in closed loop."""
+    scen = scen_fn()
+    assert scen.obstacles.shape[0] >= 3
+    result = run_closed_loop(
+        OTMPCPlanner(FAST_CONFIG), scen, jax.random.key(0), max_frames=20,
+    )
+    assert jnp.all(jnp.isfinite(result.states))
+    assert jnp.all(jnp.isfinite(result.costs))
+    assert set(SCENARIOS.keys()) >= {"symmetric", "multi", "narrow", "dense", "dynamic"}

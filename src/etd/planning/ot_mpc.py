@@ -57,12 +57,14 @@ import jax
 import jax.numpy as jnp
 
 from etd.planning.vehicle import Scenario
+from etd.schedule import Schedule
 from etd.step import init as etd_init
 from etd.step import step as etd_step
 from etd.types import (
     CostConfig,
     CouplingConfig,
     ETDConfig,
+    MutationConfig,
     ProposalConfig,
     UpdateConfig,
 )
@@ -92,6 +94,17 @@ class PlannerConfig:
             sets the ETD target's ``log_prob = -cost / temperature`` and
             the MPPI softmax denominator, so one value tunes the shared
             cost landscape rather than handicapping either planner.
+        coupling_type: Sinkhorn coupling variant (OT-MPC only):
+            ``"balanced"`` or ``"unbalanced"``.
+        coupling_rho: Unbalanced Sinkhorn marginal relaxation ratio
+            ``tau / epsilon`` (used only when ``coupling_type="unbalanced"``).
+        epsilon_end: Final epsilon for per-frame cosine annealing (OT-MPC
+            only).  ``None`` keeps ``epsilon`` fixed.
+        mutation_steps: Post-transport score-free RWM mutation sub-steps
+            per ETD iteration (OT-MPC only).  ``0`` disables mutation.
+        mutation_stepsize: Step size for RWM mutation (OT-MPC only).
+        update_type: Particle update rule (OT-MPC only):
+            ``"categorical"`` or ``"barycentric"``.
     """
 
     horizon: int = 30
@@ -104,6 +117,12 @@ class PlannerConfig:
     sinkhorn_tolerance: float = 1e-3
     damping: float = 0.5
     temperature: float = 5.0
+    coupling_type: str = "balanced"
+    coupling_rho: float = 1.0
+    epsilon_end: float | None = None
+    mutation_steps: int = 0
+    mutation_stepsize: float = 0.05
+    update_type: str = "categorical"
 
     @property
     def control_dim(self) -> int:
@@ -172,6 +191,28 @@ class OTMPCPlanner:
 
     def __init__(self, config: PlannerConfig):
         self.config = config
+        schedules: tuple = ()
+        if config.epsilon_end is not None:
+            schedules = (
+                (
+                    "epsilon",
+                    Schedule(
+                        kind="cosine_decay",
+                        value=config.epsilon,
+                        end=config.epsilon_end,
+                    ),
+                ),
+            )
+        mutation = (
+            MutationConfig(
+                kernel="rwm",
+                steps=config.mutation_steps,
+                stepsize=config.mutation_stepsize,
+                cholesky=False,
+            )
+            if config.mutation_steps > 0
+            else MutationConfig(kernel="none")
+        )
         self.etd_config = ETDConfig(
             n_particles=config.n_particles,
             n_iterations=config.n_iterations,
@@ -184,11 +225,17 @@ class OTMPCPlanner:
             ),
             cost=CostConfig(type="euclidean", normalize="median"),
             coupling=CouplingConfig(
-                type="balanced",
+                type=config.coupling_type,
                 iterations=config.sinkhorn_iterations,
                 tolerance=config.sinkhorn_tolerance,
+                rho=config.coupling_rho,
             ),
-            update=UpdateConfig(type="categorical", damping=config.damping),
+            update=UpdateConfig(
+                type=config.update_type,
+                damping=config.damping,
+            ),
+            mutation=mutation,
+            schedules=schedules,
         )
         self._plan = jax.jit(self._plan_impl)
 
@@ -247,9 +294,10 @@ class OTMPCPlanner:
             key, target, self.etd_config, init_positions=_shift(state.controls),
         )
 
+        step_info: dict[str, jnp.ndarray] = {}
         for _ in range(self.config.n_iterations):
             key, sub = jax.random.split(key)
-            etd_state, _info = etd_step(sub, etd_state, target, self.etd_config)
+            etd_state, step_info = etd_step(sub, etd_state, target, self.etd_config)
 
         costs = target.cost(etd_state.positions)      # (N,)
         best = jnp.argmin(costs)
@@ -261,7 +309,10 @@ class OTMPCPlanner:
             "best_cost": costs[best],
             "mean_cost": jnp.mean(costs),
             "spread": jnp.std(costs),
+            "coupling_ess": step_info.get("coupling_ess", jnp.asarray(0.0)),
         }
+        if "mutation_acceptance_rate" in step_info:
+            info["mutation_acceptance_rate"] = step_info["mutation_acceptance_rate"]
         return u0, new_state, info
 
 
@@ -390,6 +441,8 @@ class RolloutResult(NamedTuple):
         final_state: State after the last executed control, shape ``(4,)``.
         reached: Whether the goal was reached.
         collided: Whether any step penetrated an obstacle.
+        obstacle_positions: Obstacle centers at each executed frame,
+            shape ``(T, K, 2)``.
     """
 
     states: jnp.ndarray
@@ -400,6 +453,7 @@ class RolloutResult(NamedTuple):
     final_state: jnp.ndarray
     reached: bool
     collided: bool
+    obstacle_positions: jnp.ndarray
 
 
 def run_closed_loop(
@@ -430,33 +484,36 @@ def run_closed_loop(
     """
     import time
 
-    state = planner.reset(key, scenario)
-    x = scenario.initial_state
+    current_scenario = scenario
+    state = planner.reset(key, current_scenario)
+    x = current_scenario.initial_state
 
-    states, controls, costs, gaps, times = [], [], [], [], []
+    states, controls, costs, gaps, times, obs_hist = [], [], [], [], [], []
     reached = False
     collided = False
 
     for _ in range(max_frames):
         key, sub = jax.random.split(key)
         t0 = time.perf_counter()
-        u0, state, _ = planner.plan(sub, state, scenario, x)
+        u0, state, _ = planner.plan(sub, state, current_scenario, x)
         u0 = jax.block_until_ready(u0)
         times.append((time.perf_counter() - t0) * 1e3)
 
         u0 = jnp.clip(u0, -1.0, 1.0)
-        gap = scenario.swept_min_gap(x, u0)
+        gap = current_scenario.swept_min_gap(x, u0)
         states.append(x)
         controls.append(u0)
-        costs.append(scenario.stage_cost(x, u0))
+        costs.append(current_scenario.stage_cost(x, u0))
         gaps.append(gap)
+        obs_hist.append(current_scenario.obstacles)
 
         if gap < 0.0:
             collided = True
             break
 
-        x = scenario.model.step_state(x, u0)
-        if jnp.linalg.norm(x[:2] - scenario.goal) <= scenario.goal_tolerance:
+        x = current_scenario.model.step_state(x, u0)
+        current_scenario = current_scenario.advance_obstacles()
+        if jnp.linalg.norm(x[:2] - current_scenario.goal) <= current_scenario.goal_tolerance:
             reached = True
             break
 
@@ -469,6 +526,7 @@ def run_closed_loop(
         final_state=x,
         reached=reached,
         collided=collided,
+        obstacle_positions=jnp.stack(obs_hist),
     )
 
 

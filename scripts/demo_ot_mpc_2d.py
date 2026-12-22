@@ -1,24 +1,35 @@
-"""Closed-loop 2D obstacle-avoidance comparison: OT-MPC vs MPPI.
+"""Closed-loop 2D obstacle-avoidance comparison: OT-MPC variants vs MPPI.
 
-Two scenarios are run for both planners:
+Scenarios (defined in :mod:`etd.planning.scenarios`):
 
-* ``symmetric`` — one circular obstacle centered directly on the
-  straight-line path to the goal.  Left and right detours are exactly
-  equivalent, so the cost landscape is bimodal with equal masses.
-* ``multi`` — a slalom: two offset obstacles force a lane choice, then a
-  centered obstacle forces the opposite lane.
+* ``symmetric`` — single centered obstacle (bimodal left/right detour).
+* ``multi``     — slalom: lane gate followed by a centered obstacle.
+* ``narrow``    — walled corridor with a centered choke pillar.
+* ``dense``     — dense 8-obstacle clutter with multiple homotopy classes.
+* ``dynamic``   — moving crossing and oncoming obstacles.
+
+Planner presets:
+
+* ``OTMPC``        — balanced Sinkhorn + categorical resampling (default).
+* ``OTMPC-Unbal``  — unbalanced Sinkhorn coupling (``rho=2.0``).
+* ``OTMPC-Anneal`` — per-frame cosine epsilon annealing (``0.25 -> 0.03``).
+* ``OTMPC-RWM``    — balanced Sinkhorn + post-transport RWM mutation.
+* ``MPPI``         — per-particle softmax barycentric-mean baseline.
 
 Usage::
 
-    python scripts/demo_ot_mpc_2d.py                # table + figure
-    python scripts/demo_ot_mpc_2d.py --no-plot      # table only
+    python scripts/demo_ot_mpc_2d.py
+    python scripts/demo_ot_mpc_2d.py --scenarios symmetric,dynamic --planners OTMPC,OTMPC-Unbal,MPPI
+    python scripts/demo_ot_mpc_2d.py --no-plot --n-seeds 5
 """
 
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -30,34 +41,26 @@ from etd.planning.ot_mpc import (
     RolloutResult,
     run_closed_loop,
 )
-from etd.planning.vehicle import Scenario
+from etd.planning.scenarios import SCENARIOS
 
 # ---------------------------------------------------------------------------
-# Scenarios
+# Planner presets
 # ---------------------------------------------------------------------------
 
 
-def symmetric_scenario() -> Scenario:
-    """Single obstacle centered on the straight line from start to goal."""
-    return Scenario(
-        initial_state=jnp.array([0.0, 0.0, 0.0, 0.0]),
-        goal=jnp.array([10.0, 0.0]),
-        obstacles=jnp.array([[5.0, 0.0]]),
-        obstacle_radii=jnp.array([1.0]),
-    )
-
-
-def multi_scenario() -> Scenario:
-    """Slalom: a lane gate, then a centered obstacle forcing the other lane."""
-    return Scenario(
-        initial_state=jnp.array([0.0, 0.0, 0.0, 0.0]),
-        goal=jnp.array([12.0, 0.0]),
-        obstacles=jnp.array([[5.0, 2.4], [5.0, -2.4], [9.0, 0.0]]),
-        obstacle_radii=jnp.array([0.8, 0.8, 0.9]),
-    )
-
-
-SCENARIOS = {"symmetric": symmetric_scenario, "multi": multi_scenario}
+PLANNER_BUILDERS: dict[str, Callable[[], object]] = {
+    "OTMPC": lambda: OTMPCPlanner(PlannerConfig()),
+    "OTMPC-Unbal": lambda: OTMPCPlanner(
+        PlannerConfig(coupling_type="unbalanced", coupling_rho=2.0),
+    ),
+    "OTMPC-Anneal": lambda: OTMPCPlanner(
+        PlannerConfig(epsilon=0.25, epsilon_end=0.03),
+    ),
+    "OTMPC-RWM": lambda: OTMPCPlanner(
+        PlannerConfig(mutation_steps=2, mutation_stepsize=0.05),
+    ),
+    "MPPI": lambda: MPPIPlanner(PlannerConfig()),
+}
 
 
 # ---------------------------------------------------------------------------
@@ -66,15 +69,7 @@ SCENARIOS = {"symmetric": symmetric_scenario, "multi": multi_scenario}
 
 
 def summarize(results: list[RolloutResult]) -> dict:
-    """Aggregate a set of seeds into the comparison metrics.
-
-    Args:
-        results: Closed-loop outcomes, one per seed.
-
-    Returns:
-        Dict of scalar metrics.  ``reached``/``collided`` are success
-        counts out of ``len(results)``.
-    """
+    """Aggregate a set of seeds into comparison metrics."""
     n = len(results)
     return {
         "n": n,
@@ -88,13 +83,9 @@ def summarize(results: list[RolloutResult]) -> dict:
 
 
 def print_table(rows: list[tuple[str, str, dict]]) -> None:
-    """Print the comparison table.
-
-    Args:
-        rows: ``(scenario, planner, metrics)`` triples.
-    """
+    """Print the comparison table."""
     header = (
-        f"{'scenario':<10} {'planner':<7} {'reached':>8} {'collided':>9} "
+        f"{'scenario':<10} {'planner':<13} {'reached':>8} {'collided':>9} "
         f"{'min gap [m]':>12} {'cost':>9} {'ms/frame':>9} {'frames':>7}"
     )
     print()
@@ -102,7 +93,7 @@ def print_table(rows: list[tuple[str, str, dict]]) -> None:
     print("-" * len(header))
     for scenario, planner, m in rows:
         print(
-            f"{scenario:<10} {planner:<7} "
+            f"{scenario:<10} {planner:<13} "
             f"{m['reached']:>4d}/{m['n']:<3d} {m['collided']:>4d}/{m['n']:<4d} "
             f"{m['min_gap']:>12.2f} {m['cost']:>9.0f} {m['ms']:>9.1f} "
             f"{m['frames']:>7.1f}"
@@ -118,26 +109,16 @@ def print_table(rows: list[tuple[str, str, dict]]) -> None:
 def plot_results(
     results: dict[tuple[str, str], RolloutResult],
     rows: list[tuple[str, str, dict]],
+    planner_names: list[str],
     path: str,
 ) -> None:
-    """Save the trajectory comparison figure.
-
-    Trajectories come from one representative seed, but the legend reports
-    the aggregate success count so a single lucky or unlucky seed cannot
-    be read as the overall result.
-
-    Args:
-        results: ``(scenario, planner) -> RolloutResult`` for the seed plotted.
-        rows: Aggregate ``(scenario, planner, metrics)`` triples.
-        path: Output image path.
-    """
+    """Save the trajectory comparison figure."""
     aggregate = {(s, p): m for s, p, m in rows}
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    # ``figures`` is a repo-local package, not an installed one.
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
@@ -146,49 +127,72 @@ def plot_results(
     setup_style()
 
     scenario_names = list(dict.fromkeys(name for name, _ in results))
+    n_scen = len(scenario_names)
+    ncols = min(n_scen, 3)
+    nrows = math.ceil(n_scen / ncols)
     fig, axes = plt.subplots(
-        1, len(scenario_names), figsize=(6.0 * len(scenario_names), 3.2),
-        squeeze=False,
+        nrows, ncols, figsize=(5.5 * ncols, 3.4 * nrows), squeeze=False,
     )
+    flat_axes = [ax for row in axes for ax in row]
 
-    colors = {"OTMPC": "tab:red", "MPPI": "tab:blue"}
+    palette = {
+        "OTMPC": "tab:red",
+        "OTMPC-Unbal": "tab:orange",
+        "OTMPC-Anneal": "tab:green",
+        "OTMPC-RWM": "tab:purple",
+        "MPPI": "tab:blue",
+    }
 
-    for ax, name in zip(axes[0], scenario_names, strict=True):
+    for ax, name in zip(flat_axes, scenario_names, strict=False):
         scenario = SCENARIOS[name]()
         obstacles = scenario.obstacles
+        vel = scenario.resolved_velocities
         for k in range(obstacles.shape[0]):
+            center = tuple(float(c) for c in obstacles[k])
+            radius = float(scenario.obstacle_radii[k])
             ax.add_patch(
-                plt.Circle(
-                    tuple(obstacles[k]), float(scenario.obstacle_radii[k]),
-                    color="0.75", zorder=1,
-                )
+                plt.Circle(center, radius, color="0.75", zorder=1)
             )
+            if scenario.has_dynamic_obstacles:
+                vx, vy = float(vel[k, 0]), float(vel[k, 1])
+                if abs(vx) + abs(vy) > 1e-6:
+                    ax.annotate(
+                        "",
+                        xy=(center[0] + 2.0 * vx, center[1] + 2.0 * vy),
+                        xytext=center,
+                        arrowprops=dict(arrowstyle="->", color="0.35", lw=1.2),
+                        zorder=2,
+                    )
+
         ax.plot(*scenario.goal, "k*", markersize=12, zorder=4, label="goal")
         ax.plot(*scenario.initial_state[:2], "ko", markersize=5, zorder=4)
 
-        for planner in ("OTMPC", "MPPI"):
+        for planner in planner_names:
             r = results[(name, planner)]
-            # Prepend the start state so the path begins where the car did,
-            # then append the final state so it ends where the car stopped.
             states = jnp.concatenate(
                 [scenario.initial_state[None], r.states, r.final_state[None]],
                 axis=0,
             )
             m = aggregate[(name, planner)]
             ax.plot(
-                states[:, 0], states[:, 1], color=colors[planner], linewidth=1.8,
+                states[:, 0], states[:, 1],
+                color=palette.get(planner, "tab:gray"),
+                linewidth=1.6,
                 zorder=3,
-                label=f"{planner}: {m['reached']}/{m['n']} reach (this seed)",
+                label=f"{planner}: {m['reached']}/{m['n']}",
             )
 
         ax.set_title(name)
         ax.set_xlabel("x [m]")
         ax.set_ylabel("y [m]")
         ax.set_aspect("equal", adjustable="datalim")
-        ax.legend(loc="best", fontsize=8)
+        ax.legend(loc="best", fontsize=7)
+
+    for ax in flat_axes[n_scen:]:
+        ax.axis("off")
 
     fig.tight_layout()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     fig.savefig(path, dpi=200, bbox_inches="tight")
     plt.close(fig)
     print(f"figure written to {path}")
@@ -197,6 +201,18 @@ def plot_results(
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+
+
+def _parse_csv(raw: str, valid: dict[str, object], label: str) -> list[str]:
+    if raw.strip().lower() == "all":
+        return list(valid.keys())
+    items = [s.strip() for s in raw.split(",") if s.strip()]
+    unknown = [s for s in items if s not in valid]
+    if unknown:
+        raise ValueError(
+            f"Unknown {label}: {unknown}. Valid choices: {list(valid.keys())}"
+        )
+    return items
 
 
 def main() -> None:
@@ -211,21 +227,28 @@ def main() -> None:
         help="number of seeds to aggregate (seed, seed+1, ...)",
     )
     parser.add_argument(
-        "--max-frames", type=int, default=150, help="frame cap per rollout",
+        "--max-frames", type=int, default=160, help="frame cap per rollout",
+    )
+    parser.add_argument(
+        "--scenarios", default="all",
+        help=f"comma-separated scenarios or 'all' ({','.join(SCENARIOS)})",
+    )
+    parser.add_argument(
+        "--planners", default="all",
+        help=f"comma-separated planners or 'all' ({','.join(PLANNER_BUILDERS)})",
     )
     args = parser.parse_args()
 
-    config = PlannerConfig()
-    planners = {"OTMPC": OTMPCPlanner(config), "MPPI": MPPIPlanner(config)}
+    scenario_names = _parse_csv(args.scenarios, SCENARIOS, "scenarios")
+    planner_names = _parse_csv(args.planners, PLANNER_BUILDERS, "planners")
+    planners = {name: PLANNER_BUILDERS[name]() for name in planner_names}
 
     results: dict[tuple[str, str], RolloutResult] = {}
     rows: list[tuple[str, str, dict]] = []
 
-    for name in SCENARIOS:
+    for name in scenario_names:
         scenario = SCENARIOS[name]()
         for planner_name, planner in planners.items():
-            # Warm the JIT cache once so the first timed frame is not
-            # dominated by XLA compilation.
             run_closed_loop(
                 planner, scenario, jax.random.key(args.seed), max_frames=1,
             )
@@ -242,7 +265,7 @@ def main() -> None:
     print_table(rows)
 
     if not args.no_plot:
-        plot_results(results, rows, args.out)
+        plot_results(results, rows, planner_names, args.out)
 
 
 if __name__ == "__main__":
