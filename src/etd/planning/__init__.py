@@ -49,6 +49,8 @@ from etd.planning.truck import (
     generate_e2e_truck_priors,
     mrm_brake_knots,
     run_truck_closed_loop,
+    waypoints_to_knots,
+    wrap_angle,
 )
 from etd.planning.vehicle import (
     Scenario,
@@ -92,4 +94,6 @@ __all__ = [
     "scd_coupling_and_update",
     "scd_step",
     "symmetric_scenario",
+    "waypoints_to_knots",
+    "wrap_angle",
 ]

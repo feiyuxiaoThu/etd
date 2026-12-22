@@ -24,6 +24,7 @@ from etd.planning.truck import (
     generate_e2e_truck_priors,
     run_truck_closed_loop,
     slow_lead_overtake_scenario,
+    waypoints_to_knots,
 )
 
 # ---------------------------------------------------------------------------
@@ -137,24 +138,101 @@ def test_scd_step_preserves_exact_global_anchors():
 # ---------------------------------------------------------------------------
 
 
-def test_truck_model_enforces_jerk_and_steer_rate_limits():
-    """Actuator states obey jerk_max and steer_rate_max per step."""
-    model = TruckModel(dt=0.1, jerk_max=2.0, steer_rate_max=0.3)
-    state = jnp.array([0.0, 0.0, 0.0, 10.0, 0.0, 0.0])
-    nxt = model.step_state(state, jnp.array([1.0, 1.0]))
+def test_truck_model_enforces_jerk_steer_rate_and_brake_lag():
+    """Actuator states obey jerk_max, steer_rate_max, and first-order brake lag."""
+    model = TruckModel(dt=0.1, jerk_max=2.0, steer_rate_max=0.3, brake_lag_tau=0.35)
+    state = jnp.array([0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0])
 
-    assert abs(float(nxt[4] - state[4])) <= model.jerk_max * model.dt + 1e-6
-    assert abs(float(nxt[5] - state[5])) <= model.steer_rate_max * model.dt + 1e-6
+    # Accelerating: jerk limited
+    nxt_acc = model.step_state(state, jnp.array([1.0, 1.0]))
+    assert abs(float(nxt_acc[4] - state[4])) <= model.jerk_max * model.dt + 1e-6
+    assert abs(float(nxt_acc[5] - state[5])) <= model.steer_rate_max * model.dt + 1e-6
+
+    # Braking: first-order lag a_next = a + (dt / (tau + dt)) * (a_cmd - a)
+    nxt_brk = model.step_state(state, jnp.array([-1.0, 0.0]))
+    expected_a = (0.1 / (0.35 + 0.1)) * model.a_min
+    assert jnp.isclose(nxt_brk[4], expected_a, atol=1e-5)
 
 
-def test_truck_3disc_footprint_and_road_margin():
-    """3-disc footprint detects road boundary violation accurately."""
+def test_trailer_rk4_matches_reference_kinematics():
+    """JAX RK4 trailer yaw matches planning_rollout_runner formula."""
+    model = TruckModel()
+    yaw1_start = jnp.float32(0.0)
+    yaw1_end = jnp.float32(0.12)
+    yaw2 = jnp.float32(-0.05)
+    v_avg = jnp.float32(10.0)
+
+    got = float(model.step_trailer_heading_rk4(yaw1_start, yaw1_end, yaw2, v_avg))
+
+    # Independent scalar RK4 reference (planning_rollout_runner/kinematics.py).
+    import math
+
+    dt = 0.1
+    l2 = 9.0
+    d = 0.5
+    dth1 = 0.12
+    w1 = dth1 / dt
+
+    def deriv(tau: float, th2: float) -> float:
+        h = (0.0 + tau * dth1) - th2
+        return (10.0 / l2) * math.sin(h) - (d / l2) * w1 * math.cos(h)
+
+    k1 = deriv(0.0, -0.05)
+    k2 = deriv(0.5, -0.05 + 0.5 * dt * k1)
+    k3 = deriv(0.5, -0.05 + 0.5 * dt * k2)
+    k4 = deriv(1.0, -0.05 + dt * k3)
+    expected = -0.05 + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+    assert abs(got - expected) < 1e-5
+
+
+def test_truck_8disc_footprint_and_road_margin():
+    """8-disc tractor+trailer footprint detects trailer road-edge intrusion."""
     scen = slow_lead_overtake_scenario()
-    center_state = jnp.array([0.0, 0.0, 0.0, 10.0, 0.0, 0.0])
-    edge_state = jnp.array([0.0, 4.8, 0.0, 10.0, 0.0, 0.0])  # 4.8 + 1.275 > 5.5
+    center_state = jnp.array([0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0])
+    # Tractor at y=4.0 is inside [-5.75, 5.75], but trailer angled outward clips edge.
+    trailer_out_state = jnp.array([0.0, 3.8, 0.0, 10.0, 0.0, 0.0, -0.25])
 
+    discs = scen.model.footprint_centers(
+        center_state[:2], center_state[2], center_state[6],
+    )
+    assert discs.shape == (8, 2)
     assert float(scen.road_margin(center_state)) > 0.0
-    assert float(scen.road_margin(edge_state)) < 0.0
+    assert float(scen.road_margin(trailer_out_state)) < 0.0
+
+
+@pytest.mark.parametrize(
+    ("n_wp", "dt_wp"),
+    [(8, 0.5), (50, 0.1)],  # FlowDrive Guard (8x0.5s) and PlanTF Truck (50x0.1s)
+)
+def test_waypoints_to_knots_supports_flowdrive_and_plantf(n_wp, dt_wp):
+    """Two-stage E2E ENU waypoints decode cleanly into bounded spline knots."""
+    model = TruckModel()
+    basis = make_bspline_basis(horizon=40, n_knots=8)
+    state = jnp.array([0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0])
+    rel_times = jnp.arange(1, n_wp + 1, dtype=jnp.float32) * dt_wp
+
+    # Two modes: straight cruise and left lane shift.
+    x_wp = 10.0 * rel_times
+    y_straight = jnp.zeros_like(rel_times)
+    y_left = 3.5 * jnp.clip(rel_times / 3.0, 0.0, 1.0)
+    theta_wp = jnp.zeros_like(rel_times)
+    v_wp = jnp.full_like(rel_times, 10.0)
+
+    wps = jnp.stack([
+        jnp.stack([x_wp, y_straight, theta_wp, v_wp], axis=-1),
+        jnp.stack([x_wp, y_left, theta_wp, v_wp], axis=-1),
+    ], axis=0)  # (2, n_wp, 4)
+
+    knots = waypoints_to_knots(state, wps, rel_times, model, basis)
+    assert knots.shape == (2, 16)
+    assert jnp.all(jnp.isfinite(knots))
+    assert jnp.all(jnp.abs(knots) <= 1.0 + 1e-6)
+    # Rolling out the decoded knots tracks the straight and left-shift modes.
+    u_dec = decode_knots(knots, basis, control_dim=2)
+    traj_straight = model.rollout(state, u_dec[0])
+    traj_left = model.rollout(state, u_dec[1])
+    assert abs(float(traj_straight[-1, 1])) < 0.1
+    assert float(traj_left[-1, 1]) > 2.5
 
 
 FAST_TRUCK_CFG = TruckPlannerConfig(

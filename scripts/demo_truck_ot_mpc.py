@@ -43,6 +43,7 @@ def summarize(results: list[TruckRolloutResult]) -> dict:
         "road_viol": sum(1 for r in results if r.road_violated),
         "min_gap": min(float(jnp.min(r.gaps)) for r in results),
         "max_alat": max(float(jnp.max(r.lat_accels)) for r in results),
+        "max_hitch": max(float(jnp.max(r.hitch_angles_deg)) for r in results),
         "mrm": sum(r.mrm_frames for r in results) / n,
         "ms": float(jnp.median(jnp.concatenate([r.times_ms for r in results]))),
         "frames": sum(len(r.states) for r in results) / n,
@@ -52,7 +53,7 @@ def summarize(results: list[TruckRolloutResult]) -> dict:
 def print_table(rows: list[tuple[str, str, dict]]) -> None:
     header = (
         f"{'scenario':<10} {'planner':<11} {'reach':>6} {'coll':>5} {'dac_v':>5} "
-        f"{'min_gap':>8} {'max_alat':>8} {'mrm':>5} {'ms/fr':>7} {'frames':>7}"
+        f"{'min_gap':>8} {'alat':>6} {'hitch°':>7} {'mrm':>5} {'ms/fr':>7} {'frames':>7}"
     )
     print()
     print(header)
@@ -62,7 +63,7 @@ def print_table(rows: list[tuple[str, str, dict]]) -> None:
             f"{scen:<10} {planner:<11} "
             f"{m['reached']:>3d}/{m['n']:<2d} {m['collided']:>2d}/{m['n']:<2d} "
             f"{m['road_viol']:>2d}/{m['n']:<2d} "
-            f"{m['min_gap']:>8.2f} {m['max_alat']:>8.2f} "
+            f"{m['min_gap']:>8.2f} {m['max_alat']:>6.2f} {m['max_hitch']:>7.1f} "
             f"{m['mrm']:>5.1f} {m['ms']:>7.1f} {m['frames']:>7.1f}"
         )
     print()
