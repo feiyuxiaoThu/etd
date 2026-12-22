@@ -81,6 +81,7 @@ class NavsimBox:
 
 @dataclass(frozen=True)
 class NavsimFrame:
+    token: str
     scene_token: str
     frame_idx: int
     x: float
@@ -146,6 +147,7 @@ def _parse_frame(raw: dict) -> NavsimFrame:
         )
 
     return NavsimFrame(
+        token=str(raw.get("token", "")),
         scene_token=str(raw.get("scene_token", "")),
         frame_idx=int(raw.get("frame_idx", 0)),
         x=ego_x,
@@ -160,8 +162,14 @@ def _parse_frame(raw: dict) -> NavsimFrame:
 def load_navsim_scenes(
     logs_dir: str | Path,
     max_scenes: int = 100,
+    target_frame_tokens: set[str] | None = None,
 ) -> list[tuple[NavsimFrame, list[NavsimFrame]]]:
-    """Load ``(start_frame, future_8_frames)`` pairs from NAVSIM ``.pkl`` logs."""
+    """Load ``(start_frame, future_8_frames)`` pairs from NAVSIM ``.pkl`` logs.
+
+    When ``target_frame_tokens`` is given, matches exact frame tokens (so each
+    exported DrivoR prediction aligns to the exact frame it was inferred on).
+    Otherwise takes ``frame_idx = HISTORY_FRAMES`` once per ``scene_token``.
+    """
     root = Path(logs_dir)
     pkl_files = sorted(root.rglob("*.pkl"))
     scenes: list[tuple[NavsimFrame, list[NavsimFrame]]] = []
@@ -183,14 +191,27 @@ def load_navsim_scenes(
             if len(scenes) >= max_scenes:
                 break
             flist.sort(key=lambda r: int(r.get("frame_idx", 0)))
-            if len(flist) < HISTORY_FRAMES + 1 + NAVSIM_STEPS:
-                continue
-            start_f = _parse_frame(flist[HISTORY_FRAMES])
-            future_fs = [
-                _parse_frame(flist[HISTORY_FRAMES + 1 + k])
-                for k in range(NAVSIM_STEPS)
-            ]
-            scenes.append((start_f, future_fs))
+            if target_frame_tokens is not None:
+                for i, rf in enumerate(flist):
+                    if len(scenes) >= max_scenes:
+                        break
+                    ftok = str(rf.get("token", ""))
+                    if ftok not in target_frame_tokens:
+                        continue
+                    if i + NAVSIM_STEPS >= len(flist):
+                        continue
+                    start_f = _parse_frame(rf)
+                    future_fs = [_parse_frame(flist[i + 1 + k]) for k in range(NAVSIM_STEPS)]
+                    scenes.append((start_f, future_fs))
+            else:
+                if len(flist) < HISTORY_FRAMES + 1 + NAVSIM_STEPS:
+                    continue
+                start_f = _parse_frame(flist[HISTORY_FRAMES])
+                future_fs = [
+                    _parse_frame(flist[HISTORY_FRAMES + 1 + k])
+                    for k in range(NAVSIM_STEPS)
+                ]
+                scenes.append((start_f, future_fs))
 
     return scenes
 
@@ -330,6 +351,34 @@ def build_causal_priors_world(start: NavsimFrame) -> tuple[np.ndarray, np.ndarra
     return modes_world, rel_t
 
 
+def load_drivor_cache(cache_path: str | Path) -> dict[str, np.ndarray]:
+    """Load exported DrivoR Ego-Local multimodal proposals keyed by ``frame_token``."""
+    data = np.load(cache_path, allow_pickle=False)
+    tokens = data["frame_tokens"] if "frame_tokens" in data else data["scene_tokens"]
+    props = data["proposals_local"]  # (S, K, 8, 3) -> [x, y, heading]
+    return {str(tok): props[i] for i, tok in enumerate(tokens)}
+
+
+def drivor_local_to_world_priors(
+    props_local: np.ndarray,   # (K, 8, 3) [x, y, heading] in ego frame @ 0.5s
+    start: NavsimFrame,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Convert DrivoR ``(K, 8, 3)`` Ego-Local proposals to ``(K, 8, 4)`` world frame."""
+    rel_t = np.arange(1, NAVSIM_STEPS + 1, dtype=np.float32) * NAVSIM_DT
+    k_modes = props_local.shape[0]
+    xy = props_local[:, :, :2].astype(np.float64)
+    prev_xy = np.concatenate(
+        [np.zeros((k_modes, 1, 2), dtype=np.float64), xy[:, :-1, :]],
+        axis=1,
+    )
+    speeds = np.linalg.norm(xy - prev_xy, axis=-1) / NAVSIM_DT  # (K, 8)
+    local_4 = np.concatenate(
+        [props_local.astype(np.float32), speeds[..., None].astype(np.float32)],
+        axis=-1,
+    )  # (K, 8, 4)
+    return trajectory_ego_to_world(local_4, start.x, start.y, start.yaw), rel_t
+
+
 def _extract_obstacles_world(start: NavsimFrame) -> np.ndarray:
     """Return exact OBB array ``(M, 7)``: ``[x, y, vx, vy, yaw, length, width]``."""
     if not start.boxes:
@@ -421,14 +470,25 @@ def main() -> None:
         default="/data/datasets/openscene/navsim_logs/mini",
         help="Directory containing NAVSIM .pkl logs",
     )
-    parser.add_argument("--max-scenes", type=int, default=60)
+    parser.add_argument("--max-scenes", type=int, default=100)
+    parser.add_argument(
+        "--drivor-cache",
+        default=None,
+        help="Optional .npz exported by scripts/export_drivor_priors.py",
+    )
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
-    scenes = load_navsim_scenes(args.logs_dir, max_scenes=args.max_scenes)
+    drivor_map = load_drivor_cache(args.drivor_cache) if args.drivor_cache else None
+    scenes = load_navsim_scenes(
+        args.logs_dir,
+        max_scenes=args.max_scenes,
+        target_frame_tokens=set(drivor_map.keys()) if drivor_map is not None else None,
+    )
     if not scenes:
-        raise RuntimeError(f"No NAVSIM scenes found in {args.logs_dir}")
-    print(f"Loaded {len(scenes)} real NAVSIM scenes from {args.logs_dir}")
+        raise RuntimeError(f"No matching NAVSIM scenes found in {args.logs_dir}")
+    prior_label = "DrivoR" if drivor_map is not None else "CV"
+    print(f"Loaded {len(scenes)} real NAVSIM scenes from {args.logs_dir} (prior={prior_label})")
 
     cfg = TruckPlannerConfig(
         horizon=40,
@@ -450,9 +510,14 @@ def main() -> None:
     )
     mppi_planner = MPPITruckPostProcessor(cfg)
 
+    def get_priors(start: NavsimFrame) -> tuple[np.ndarray, np.ndarray]:
+        if drivor_map is not None:
+            return drivor_local_to_world_priors(drivor_map[start.token], start)
+        return build_causal_priors_world(start)
+
     # Warm JIT on scene 0 so reported latency excludes XLA compilation.
     s0, _ = scenes[0]
-    p0, rt0 = build_causal_priors_world(s0)
+    p0, rt0 = get_priors(s0)
     o0 = _extract_obstacles_world(s0)
     otmpc_adapter.plan_world_frame(
         s0.x, s0.y, s0.yaw, s0.speed, p0, rt0, o0,
@@ -460,28 +525,32 @@ def main() -> None:
     )
     run_mppi_one_scene(mppi_planner, s0, p0, rt0, o0, jax.random.key(args.seed))
 
-    agg: dict[str, list[dict[str, float]]] = {"CV-Prior": [], "MPPI": [], "OT-MPC": []}
-    times: dict[str, list[float]] = {"CV-Prior": [], "MPPI": [], "OT-MPC": []}
+    raw_name = f"{prior_label}-Raw"
+    mppi_name = f"{prior_label}+MPPI"
+    ot_name = f"{prior_label}+OT-MPC"
+    names = (raw_name, mppi_name, ot_name)
+    agg: dict[str, list[dict[str, float]]] = {k: [] for k in names}
+    times: dict[str, list[float]] = {k: [] for k in names}
 
     for idx, (start, future) in enumerate(scenes):
-        priors_world, rel_t = build_causal_priors_world(start)
+        priors_world, rel_t = get_priors(start)
         obs_world = _extract_obstacles_world(start)
 
-        # 1. Causal CV-Prior (Mode 0)
+        # 1. Raw top-1 prior
         t0 = time.perf_counter()
-        cv_traj = priors_world[0]
-        times["CV-Prior"].append((time.perf_counter() - t0) * 1e3)
-        agg["CV-Prior"].append(score_pdm(cv_traj, start, future))
+        raw_traj = priors_world[0]
+        times[raw_name].append((time.perf_counter() - t0) * 1e3)
+        agg[raw_name].append(score_pdm(raw_traj, start, future))
 
-        # 2. MPPI
+        # 2. MPPI post-processing
         mppi_traj, mppi_ms = run_mppi_one_scene(
             mppi_planner, start, priors_world, rel_t, obs_world,
             jax.random.key(args.seed + idx),
         )
-        times["MPPI"].append(mppi_ms)
-        agg["MPPI"].append(score_pdm(mppi_traj, start, future))
+        times[mppi_name].append(mppi_ms)
+        agg[mppi_name].append(score_pdm(mppi_traj, start, future))
 
-        # 3. OT-MPC (SCD)
+        # 3. OT-MPC (SCD) post-processing
         otmpc_adapter.reset()
         res = otmpc_adapter.plan_world_frame(
             start.x, start.y, start.yaw, start.speed,
@@ -489,17 +558,17 @@ def main() -> None:
             ego_accel=start.accel,
             lane_y_bounds_local=(-CORRIDOR_HALF_WIDTH, CORRIDOR_HALF_WIDTH),
         )
-        times["OT-MPC"].append(res.infer_ms)
-        agg["OT-MPC"].append(score_pdm(_resample_40_to_8(res.trajectory_world), start, future))
+        times[ot_name].append(res.infer_ms)
+        agg[ot_name].append(score_pdm(_resample_40_to_8(res.trajectory_world), start, future))
 
     header = (
-        f"{'planner':<10} {'scenes':>6} {'PDM':>7} {'NC':>7} {'DAC':>7} "
+        f"{'planner':<14} {'scenes':>6} {'PDM':>7} {'NC':>7} {'DAC':>7} "
         f"{'TTC':>7} {'Comf':>7} {'EP':>7} {'ms/sc':>8}"
     )
     print()
     print(header)
     print("-" * len(header))
-    for name in ("CV-Prior", "MPPI", "OT-MPC"):
+    for name in names:
         rows = agg[name]
         n = len(rows)
         means = {
@@ -508,7 +577,7 @@ def main() -> None:
         }
         med_ms = float(np.median(times[name]))
         print(
-            f"{name:<10} {n:>6d} {means['pdm']:>7.4f} {means['nc']:>7.4f} "
+            f"{name:<14} {n:>6d} {means['pdm']:>7.4f} {means['nc']:>7.4f} "
             f"{means['dac']:>7.4f} {means['ttc']:>7.4f} {means['comfort']:>7.4f} "
             f"{means['ep']:>7.4f} {med_ms:>8.1f}"
         )
