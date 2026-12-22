@@ -474,6 +474,7 @@ jax.tree_util.register_dataclass(
 # ---------------------------------------------------------------------------
 
 
+@jax.jit
 def waypoints_to_knots(
     state: jnp.ndarray,            # (7,)
     waypoints_enu: jnp.ndarray,    # (K, T_wp, 4) -> (x, y, theta, speed)
@@ -552,6 +553,7 @@ def _lane_tracking_controls(
     return controls  # (H, 2)
 
 
+@jax.jit
 def mrm_brake_knots(
     state: jnp.ndarray,
     scenario: TruckScenario,
