@@ -40,6 +40,7 @@ from etd.planning.adapters import (
     trajectory_ego_to_world,
     trajectory_world_to_ego,
     vec_world_to_ego,
+    wrap_angle_np,
 )
 from etd.planning.scd import SCDConfig, decode_knots
 from etd.planning.truck import (
@@ -314,12 +315,14 @@ def score_pdm(
 def build_causal_priors_world(start: NavsimFrame) -> tuple[np.ndarray, np.ndarray]:
     """Build 4 strictly causal multimodal trajectories ``(4, 8, 4)`` in world frame."""
     rel_t = np.arange(1, NAVSIM_STEPS + 1, dtype=np.float32) * NAVSIM_DT
-    v0 = max(start.speed, 0.5)
+    v0 = max(start.speed, 0.0)
     modes_local = []
     for lat_target, v_scale in ((0.0, 1.0), (2.4, 1.0), (-2.4, 1.0), (0.0, 0.45)):
         v_t = np.full_like(rel_t, v0 * v_scale)
         lx = v_t * rel_t
-        ly = lat_target * np.clip(rel_t / 3.0, 0.0, 1.0)
+        # Only propose lateral detours when the vehicle is actually moving.
+        lat_scale = 1.0 if v0 >= 0.5 else 0.0
+        ly = (lat_target * lat_scale) * np.clip(rel_t / 3.0, 0.0, 1.0)
         modes_local.append(np.stack([lx, ly, np.zeros_like(rel_t), v_t], axis=-1))
     modes_world = trajectory_ego_to_world(
         np.stack(modes_local, axis=0), start.x, start.y, start.yaw,
@@ -328,11 +331,12 @@ def build_causal_priors_world(start: NavsimFrame) -> tuple[np.ndarray, np.ndarra
 
 
 def _extract_obstacles_world(start: NavsimFrame) -> np.ndarray:
+    """Return exact OBB array ``(M, 7)``: ``[x, y, vx, vy, yaw, length, width]``."""
     if not start.boxes:
-        return np.zeros((0, 5), dtype=np.float32)
+        return np.zeros((0, 7), dtype=np.float32)
     return np.array(
         [
-            [b.x, b.y, b.vx, b.vy, 0.5 * math.hypot(b.length, b.width)]
+            [b.x, b.y, b.vx, b.vy, b.yaw, b.length, b.width]
             for b in start.boxes
         ],
         dtype=np.float32,
@@ -362,23 +366,30 @@ def run_mppi_one_scene(
     obs_xy = np.full((max_obstacles, 2), 1e4, dtype=np.float32)
     obs_v = np.zeros((max_obstacles, 2), dtype=np.float32)
     obs_r = np.zeros((max_obstacles,), dtype=np.float32)
+    obs_yaw = np.zeros((max_obstacles,), dtype=np.float32)
+    obs_size = np.zeros((max_obstacles, 2), dtype=np.float32)
     if len(obstacles_world) > 0:
         local_xy = points_world_to_ego(obstacles_world[:, :2], start.x, start.y, start.yaw)
         order = np.argsort(np.linalg.norm(local_xy, axis=-1))[:max_obstacles]
         n_sel = len(order)
         obs_xy[:n_sel] = local_xy[order]
         obs_v[:n_sel] = vec_world_to_ego(obstacles_world[order, 2:4], start.yaw)
-        obs_r[:n_sel] = obstacles_world[order, 4]
+        obs_yaw[:n_sel] = wrap_angle_np(obstacles_world[order, 4] - start.yaw).astype(np.float32)
+        obs_size[:n_sel] = obstacles_world[order, 5:7]
 
     scenario = TruckScenario(
         initial_state=ego_local,
-        cruise_speed=max(start.speed, 4.0),
+        cruise_speed=max(start.speed, 0.0),
         lane_y_min=-CORRIDOR_HALF_WIDTH,
         lane_y_max=CORRIDOR_HALF_WIDTH,
         obstacles=jnp.asarray(obs_xy),
         obstacle_radii=jnp.asarray(obs_r),
         obstacle_velocities=jnp.asarray(obs_v),
+        obstacle_yaws=jnp.asarray(obs_yaw),
+        obstacle_sizes=jnp.asarray(obs_size),
         model=model,
+        safe_margin=0.35,
+        prior_weight=1.5,
     )
     basis = mppi.basis
     up_local = trajectory_world_to_ego(priors_world, start.x, start.y, start.yaw)

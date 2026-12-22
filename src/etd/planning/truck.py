@@ -260,6 +260,8 @@ class TruckScenario:
         default_factory=lambda: jnp.zeros((0,), dtype=jnp.float32),
     )
     obstacle_velocities: jnp.ndarray | None = None
+    obstacle_yaws: jnp.ndarray | None = None
+    obstacle_sizes: jnp.ndarray | None = None   # (K, 2) -> [length, width] for exact OBB
     model: TruckModel = TruckModel()
     safe_margin: float = 0.75
     collision_weight: float = 8000.0
@@ -356,13 +358,25 @@ class TruckScenario:
         # 1. Dynamic obstacle clearance across all 8 discs: (M, H, 8, K)
         if self.obstacles.shape[0] > 0:
             obs_traj = self.obstacle_positions_over_horizon(horizon)  # (H, K, 2)
-            dist = jnp.linalg.norm(
-                discs[:, :, :, None, :] - obs_traj[None, :, None, :, :],
-                axis=-1,
-            )
-            gaps = dist - (
-                self.obstacle_radii[None, None, None, :] + disc_r[None, None, :, None]
-            )
+            diff = discs[:, :, :, None, :] - obs_traj[None, :, None, :, :]  # (M, H, 8, K, 2)
+            if self.obstacle_sizes is not None and self.obstacle_yaws is not None:
+                # Exact point-to-OBB signed distance minus ego disc radius.
+                c_o = jnp.cos(self.obstacle_yaws)[None, None, None, :]  # (1, 1, 1, K)
+                s_o = jnp.sin(self.obstacle_yaws)[None, None, None, :]
+                lx = diff[..., 0] * c_o + diff[..., 1] * s_o
+                ly = -diff[..., 0] * s_o + diff[..., 1] * c_o
+                hx = 0.5 * self.obstacle_sizes[None, None, None, :, 0]
+                hy = 0.5 * self.obstacle_sizes[None, None, None, :, 1]
+                qx = jnp.abs(lx) - hx
+                qy = jnp.abs(ly) - hy
+                outside = jnp.hypot(jnp.maximum(qx, 0.0), jnp.maximum(qy, 0.0))
+                inside = jnp.minimum(jnp.maximum(qx, qy), 0.0)
+                gaps = (outside + inside) - disc_r[None, None, :, None]
+            else:
+                dist = jnp.linalg.norm(diff, axis=-1)
+                gaps = dist - (
+                    self.obstacle_radii[None, None, None, :] + disc_r[None, None, :, None]
+                )
             min_obs_gap = jnp.min(gaps, axis=(1, 2, 3))
             penetration = jnp.maximum(-gaps, 0.0)
             intrusion = jnp.maximum(self.safe_margin - gaps, 0.0)
@@ -460,7 +474,8 @@ jax.tree_util.register_dataclass(
     data_fields=[
         "initial_state", "goal_x", "target_lane_y", "cruise_speed",
         "lane_y_min", "lane_y_max", "obstacles", "obstacle_radii",
-        "obstacle_velocities", "safe_margin", "collision_weight",
+        "obstacle_velocities", "obstacle_yaws", "obstacle_sizes",
+        "safe_margin", "collision_weight",
         "margin_weight", "road_weight", "hitch_weight", "lat_accel_weight",
         "lane_weight", "speed_weight", "yaw_weight", "comfort_weight",
         "prior_weight", "box_weight",

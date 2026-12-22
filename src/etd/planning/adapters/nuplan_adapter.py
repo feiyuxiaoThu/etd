@@ -127,6 +127,8 @@ class NuPlanOTMPCAdapter:
         ego_steer: float = 0.0,
         trailer_yaw_world: float | None = None,
         lane_y_bounds_local: tuple[float, float] = (-5.75, 5.75),
+        safe_margin: float = 0.35,
+        prior_weight: float = 1.5,
     ) -> NuPlanPostProcessResult:
         """Refine world-frame PlanTF / E2E trajectories via Ego-Local OT-MPC.
 
@@ -135,11 +137,14 @@ class NuPlanOTMPCAdapter:
             upstream_trajs_world: Upstream trajectory(ies), shape ``(T, 4)`` or
                 ``(K, T, 4)`` with columns ``[x, y, yaw_rad, speed_mps]``.
             rel_times_s: Relative timestamps ``(T,)`` of the upstream waypoints.
-            obstacles_world: Optional dynamic obstacles ``(M, 5)`` with columns
-                ``[x, y, vx, vy, radius]`` in world frame.
+            obstacles_world: Optional dynamic obstacles, either ``(M, 5)``
+                ``[x, y, vx, vy, radius]`` or ``(M, 7)`` exact OBB
+                ``[x, y, vx, vy, yaw, length, width]`` in world frame.
             ego_accel, ego_steer: Current longitudinal accel and steering angle.
             trailer_yaw_world: Optional trailer yaw (used for ``articulated_truck_49t``).
             lane_y_bounds_local: ``(y_min, y_max)`` drivable corridor in Ego-Local frame.
+            safe_margin: Soft obstacle clearance buffer in meters.
+            prior_weight: E2E prior anchor weight.
         """
         t0 = time.perf_counter()
 
@@ -158,6 +163,13 @@ class NuPlanOTMPCAdapter:
         obs_xy = np.full((k_cap, 2), 1e4, dtype=np.float32)
         obs_v = np.zeros((k_cap, 2), dtype=np.float32)
         obs_r = np.zeros((k_cap,), dtype=np.float32)
+        use_obb = (
+            obstacles_world is not None
+            and len(obstacles_world) > 0
+            and np.asarray(obstacles_world).shape[1] >= 7
+        )
+        obs_yaw = np.zeros((k_cap,), dtype=np.float32) if use_obb else None
+        obs_size = np.zeros((k_cap, 2), dtype=np.float32) if use_obb else None
 
         if obstacles_world is not None and len(obstacles_world) > 0:
             arr = np.asarray(obstacles_world, dtype=np.float32)
@@ -167,15 +179,20 @@ class NuPlanOTMPCAdapter:
             n_sel = len(order)
             obs_xy[:n_sel] = local_xy[order]
             obs_v[:n_sel] = vec_world_to_ego(arr[order, 2:4], ego_yaw)
-            obs_r[:n_sel] = arr[order, 4]
+            if use_obb:
+                obs_yaw[:n_sel] = wrap_angle_np(arr[order, 4] - ego_yaw).astype(np.float32)
+                obs_size[:n_sel] = arr[order, 5:7]
+            else:
+                obs_r[:n_sel] = arr[order, 4]
 
         up_arr = np.asarray(upstream_trajs_world, dtype=np.float32)
         if up_arr.ndim == 2:
             up_arr = up_arr[None, :, :]
+        # Preserve stopped / low-speed ego intent (never force a stopped car to accelerate).
         cruise_v = (
-            max(float(np.nanmedian(up_arr[:, :, 3])), 4.0)
+            max(float(np.nanmedian(up_arr[0, :, 3])), 0.0)
             if up_arr.size > 0
-            else max(ego_speed, 8.0)
+            else max(ego_speed, 0.0)
         )
 
         scenario = TruckScenario(
@@ -186,7 +203,11 @@ class NuPlanOTMPCAdapter:
             obstacles=jnp.asarray(obs_xy),
             obstacle_radii=jnp.asarray(obs_r),
             obstacle_velocities=jnp.asarray(obs_v),
+            obstacle_yaws=jnp.asarray(obs_yaw) if obs_yaw is not None else None,
+            obstacle_sizes=jnp.asarray(obs_size) if obs_size is not None else None,
             model=self.model,
+            safe_margin=safe_margin,
+            prior_weight=prior_weight,
         )
 
         if self._planner_state is None:
