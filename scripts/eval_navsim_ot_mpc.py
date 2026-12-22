@@ -379,6 +379,18 @@ def drivor_local_to_world_priors(
     return trajectory_ego_to_world(local_4, start.x, start.y, start.yaw), rel_t
 
 
+def load_map_sdf_cache(
+    cache_path: str | Path,
+) -> tuple[dict[str, np.ndarray], np.ndarray, float]:
+    """Load Ego-Local 2D map SDF grids exported by ``export_navsim_map_sdf.py``."""
+    data = np.load(cache_path, allow_pickle=False)
+    tokens = data["frame_tokens"]
+    grids = data["sdf_grids"]
+    origin = data["origin"].astype(np.float32)
+    res = float(data["res"])
+    return {str(tok): grids[i] for i, tok in enumerate(tokens)}, origin, res
+
+
 def _extract_obstacles_world(start: NavsimFrame) -> np.ndarray:
     """Return exact OBB array ``(M, 7)``: ``[x, y, vx, vy, yaw, length, width]``."""
     if not start.boxes:
@@ -406,6 +418,9 @@ def run_mppi_one_scene(
     obstacles_world: np.ndarray,
     key: jax.Array,
     max_obstacles: int = 16,
+    map_sdf_grid: np.ndarray | None = None,
+    map_sdf_origin: np.ndarray | None = None,
+    map_sdf_res: float = 0.5,
 ) -> tuple[np.ndarray, float]:
     t0 = time.perf_counter()
     model = NUPLAN_PASSENGER_MODEL
@@ -426,6 +441,7 @@ def run_mppi_one_scene(
         obs_yaw[:n_sel] = wrap_angle_np(obstacles_world[order, 4] - start.yaw).astype(np.float32)
         obs_size[:n_sel] = obstacles_world[order, 5:7]
 
+    has_map_sdf = map_sdf_grid is not None and map_sdf_origin is not None
     scenario = TruckScenario(
         initial_state=ego_local,
         cruise_speed=max(start.speed, 0.0),
@@ -436,9 +452,14 @@ def run_mppi_one_scene(
         obstacle_velocities=jnp.asarray(obs_v),
         obstacle_yaws=jnp.asarray(obs_yaw),
         obstacle_sizes=jnp.asarray(obs_size),
+        map_sdf_grid=jnp.asarray(map_sdf_grid, dtype=jnp.float32) if has_map_sdf else None,
+        map_sdf_origin=jnp.asarray(map_sdf_origin, dtype=jnp.float32) if has_map_sdf else None,
+        map_sdf_res=float(map_sdf_res),
         model=model,
         safe_margin=0.35,
         prior_weight=1.5,
+        lane_weight=0.0 if has_map_sdf else 0.6,
+        yaw_weight=0.0 if has_map_sdf else 15.0,
     )
     basis = mppi.basis
     up_local = trajectory_world_to_ego(priors_world, start.x, start.y, start.yaw)
@@ -477,6 +498,22 @@ def main() -> None:
         help="Optional .npz exported by scripts/export_drivor_priors.py",
     )
     parser.add_argument(
+        "--map-sdf-cache",
+        default=None,
+        help="Optional .npz exported by scripts/export_navsim_map_sdf.py",
+    )
+    parser.add_argument(
+        "--incumbent-arbitration",
+        action="store_true",
+        help="Enable safety-first incumbent arbitration for OT-MPC",
+    )
+    parser.add_argument(
+        "--arbitration-margin",
+        type=float,
+        default=5.0,
+        help="Required cost improvement over safe incumbent (use 'inf' for safety-only override)",
+    )
+    parser.add_argument(
         "--dump-trajs",
         default=None,
         help="Optional .npz path to save planned world trajectories for official map DAC scoring",
@@ -485,6 +522,10 @@ def main() -> None:
     args = parser.parse_args()
 
     drivor_map = load_drivor_cache(args.drivor_cache) if args.drivor_cache else None
+    if args.map_sdf_cache:
+        sdf_map, sdf_origin, sdf_res = load_map_sdf_cache(args.map_sdf_cache)
+    else:
+        sdf_map, sdf_origin, sdf_res = None, None, 0.5
     scenes = load_navsim_scenes(
         args.logs_dir,
         max_scenes=args.max_scenes,
@@ -524,11 +565,21 @@ def main() -> None:
     s0, _ = scenes[0]
     p0, rt0 = get_priors(s0)
     o0 = _extract_obstacles_world(s0)
+    g0 = sdf_map.get(s0.token) if sdf_map is not None else None
     otmpc_adapter.plan_world_frame(
         s0.x, s0.y, s0.yaw, s0.speed, p0, rt0, o0,
-        ego_accel=s0.accel, lane_y_bounds_local=(-CORRIDOR_HALF_WIDTH, CORRIDOR_HALF_WIDTH),
+        ego_accel=s0.accel,
+        lane_y_bounds_local=(-CORRIDOR_HALF_WIDTH, CORRIDOR_HALF_WIDTH),
+        map_sdf_grid=g0,
+        map_sdf_origin=sdf_origin,
+        map_sdf_res=sdf_res,
+        incumbent_arbitration=args.incumbent_arbitration,
+        arbitration_margin=args.arbitration_margin,
     )
-    run_mppi_one_scene(mppi_planner, s0, p0, rt0, o0, jax.random.key(args.seed))
+    run_mppi_one_scene(
+        mppi_planner, s0, p0, rt0, o0, jax.random.key(args.seed),
+        map_sdf_grid=g0, map_sdf_origin=sdf_origin, map_sdf_res=sdf_res,
+    )
 
     raw_name = f"{prior_label}-Raw"
     mppi_name = f"{prior_label}+MPPI"
@@ -538,10 +589,12 @@ def main() -> None:
     times: dict[str, list[float]] = {k: [] for k in names}
     dumped: dict[str, list[np.ndarray]] = {k: [] for k in names}
     dumped_tokens: list[str] = []
+    override_count = 0
 
     for idx, (start, future) in enumerate(scenes):
         priors_world, rel_t = get_priors(start)
         obs_world = _extract_obstacles_world(start)
+        g_cur = sdf_map.get(start.token) if sdf_map is not None else None
         dumped_tokens.append(start.token)
 
         # 1. Raw top-1 prior
@@ -555,6 +608,7 @@ def main() -> None:
         mppi_traj, mppi_ms = run_mppi_one_scene(
             mppi_planner, start, priors_world, rel_t, obs_world,
             jax.random.key(args.seed + idx),
+            map_sdf_grid=g_cur, map_sdf_origin=sdf_origin, map_sdf_res=sdf_res,
         )
         times[mppi_name].append(mppi_ms)
         agg[mppi_name].append(score_pdm(mppi_traj, start, future))
@@ -567,11 +621,21 @@ def main() -> None:
             priors_world, rel_t, obs_world,
             ego_accel=start.accel,
             lane_y_bounds_local=(-CORRIDOR_HALF_WIDTH, CORRIDOR_HALF_WIDTH),
+            map_sdf_grid=g_cur,
+            map_sdf_origin=sdf_origin,
+            map_sdf_res=sdf_res,
+            incumbent_arbitration=args.incumbent_arbitration,
+            arbitration_margin=args.arbitration_margin,
         )
+        if res.overrode_incumbent:
+            override_count += 1
         times[ot_name].append(res.infer_ms)
         ot_traj = _resample_40_to_8(res.trajectory_world)
         agg[ot_name].append(score_pdm(ot_traj, start, future))
         dumped[ot_name].append(ot_traj.astype(np.float32))
+
+    if args.incumbent_arbitration:
+        print(f"OT-MPC overrode incumbent on {override_count}/{len(scenes)} scenes")
 
     if args.dump_trajs:
         dump_path = Path(args.dump_trajs)

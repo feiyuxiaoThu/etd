@@ -75,6 +75,7 @@ class NuPlanPostProcessResult:
     best_cost: float
     coupling_ess: float
     infer_ms: float
+    overrode_incumbent: bool = True
 
 
 class NuPlanOTMPCAdapter:
@@ -129,6 +130,11 @@ class NuPlanOTMPCAdapter:
         lane_y_bounds_local: tuple[float, float] = (-5.75, 5.75),
         safe_margin: float = 0.35,
         prior_weight: float = 1.5,
+        map_sdf_grid: np.ndarray | None = None,
+        map_sdf_origin: np.ndarray | None = None,
+        map_sdf_res: float = 0.5,
+        incumbent_arbitration: bool = False,
+        arbitration_margin: float = 5.0,
     ) -> NuPlanPostProcessResult:
         """Refine world-frame PlanTF / E2E trajectories via Ego-Local OT-MPC.
 
@@ -195,6 +201,7 @@ class NuPlanOTMPCAdapter:
             else max(ego_speed, 0.0)
         )
 
+        has_map_sdf = map_sdf_grid is not None and map_sdf_origin is not None
         scenario = TruckScenario(
             initial_state=ego_local,
             cruise_speed=cruise_v,
@@ -205,9 +212,17 @@ class NuPlanOTMPCAdapter:
             obstacle_velocities=jnp.asarray(obs_v),
             obstacle_yaws=jnp.asarray(obs_yaw) if obs_yaw is not None else None,
             obstacle_sizes=jnp.asarray(obs_size) if obs_size is not None else None,
+            map_sdf_grid=jnp.asarray(map_sdf_grid, dtype=jnp.float32) if has_map_sdf else None,
+            map_sdf_origin=(
+                jnp.asarray(map_sdf_origin, dtype=jnp.float32) if has_map_sdf else None
+            ),
+            map_sdf_res=float(map_sdf_res),
             model=self.model,
             safe_margin=safe_margin,
             prior_weight=prior_weight,
+            # On real curved HD maps, do not pull turning trajectories toward y=0 / yaw=0.
+            lane_weight=0.0 if has_map_sdf else 0.6,
+            yaw_weight=0.0 if has_map_sdf else 15.0,
         )
 
         if self._planner_state is None:
@@ -257,6 +272,37 @@ class NuPlanOTMPCAdapter:
             np.arange(1, self.config.horizon + 1, dtype=np.float32) * self.model.dt
         )
 
+        # Optional safety-first incumbent arbitration: preserve upstream top-1
+        # when it is already causally safe and not meaningfully worse than OT-MPC.
+        overrode = True
+        if incumbent_arbitration and up_knots.shape[0] > 0:
+            raw_c, raw_s = scenario.evaluate_knots(ego_local, up_knots[:1], basis, priors)
+            ot_c, ot_s = scenario.evaluate_knots(
+                ego_local, chosen_knots[None, :], basis, priors,
+            )
+            raw_is_safe = bool(raw_s[0])
+            ot_is_safe = bool(ot_s[0])
+            if raw_is_safe and (
+                (not ot_is_safe)
+                or float(ot_c[0]) >= float(raw_c[0]) - arbitration_margin
+            ):
+                # Resample exact upstream top-1 world trajectory onto rel_times_out.
+                t_src = np.concatenate([[0.0], np.asarray(rel_times_s, dtype=np.float64)])
+                x_src = np.concatenate([[ego_x], up_arr[0, :, 0]])
+                y_src = np.concatenate([[ego_y], up_arr[0, :, 1]])
+                th_src = np.unwrap(np.concatenate([[ego_yaw], up_arr[0, :, 2]]))
+                v_src = np.concatenate([[ego_speed], up_arr[0, :, 3]])
+                traj_world = np.stack(
+                    [
+                        np.interp(rel_times_out, t_src, x_src),
+                        np.interp(rel_times_out, t_src, y_src),
+                        wrap_angle_np(np.interp(rel_times_out, t_src, th_src)),
+                        np.interp(rel_times_out, t_src, v_src),
+                    ],
+                    axis=-1,
+                ).astype(np.float32)
+                overrode = False
+
         return NuPlanPostProcessResult(
             trajectory_world=traj_world,
             rel_times_s=rel_times_out,
@@ -265,6 +311,7 @@ class NuPlanOTMPCAdapter:
             best_cost=float(info["best_cost"]),
             coupling_ess=float(info["coupling_ess"]),
             infer_ms=(time.perf_counter() - t0) * 1e3,
+            overrode_incumbent=overrode,
         )
 
 

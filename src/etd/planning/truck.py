@@ -262,6 +262,9 @@ class TruckScenario:
     obstacle_velocities: jnp.ndarray | None = None
     obstacle_yaws: jnp.ndarray | None = None
     obstacle_sizes: jnp.ndarray | None = None   # (K, 2) -> [length, width] for exact OBB
+    map_sdf_grid: jnp.ndarray | None = None     # (Nx, Ny) signed dist to drivable area (>0 inside)
+    map_sdf_origin: jnp.ndarray | None = None   # (2,) [x_min, y_min] in Ego-Local frame
+    map_sdf_res: float = 0.5                    # grid cell size in meters
     model: TruckModel = TruckModel()
     safe_margin: float = 0.75
     collision_weight: float = 8000.0
@@ -390,23 +393,55 @@ class TruckScenario:
             coll_cost = jnp.zeros((knots_flat.shape[0],))
             margin_cost = jnp.zeros((knots_flat.shape[0],))
 
-        # 2. Road corridor boundary (DAC) across all 8 tractor + trailer discs
-        y_discs = discs[..., 1]  # (M, H, 8)
-        r_b = disc_r[None, None, :]
-        viol_lo = jnp.maximum(self.lane_y_min - (y_discs - r_b), 0.0)
-        viol_hi = jnp.maximum((y_discs + r_b) - self.lane_y_max, 0.0)
-        road_viol = viol_lo + viol_hi
-        min_road_margin = jnp.min(
-            jnp.minimum(
-                y_discs - r_b - self.lane_y_min,
-                self.lane_y_max - (y_discs + r_b),
-            ),
-            axis=(1, 2),
-        )
-        road_cost = (
-            jnp.sum(road_viol > 0.0, axis=(1, 2)) * self.road_weight
-            + jnp.sum(road_viol ** 2, axis=(1, 2)) * self.road_weight
-        )
+        # 2. Road corridor boundary (DAC): real 2D Map SDF grid if available,
+        # otherwise straight corridor bounds across all 8 tractor + trailer discs.
+        if self.map_sdf_grid is not None and self.map_sdf_origin is not None:
+            # Bilinear interpolation of Ego-Local drivable-area SDF at tractor centers.
+            # Positive = inside drivable area, negative = outside drivable area.
+            gx = (pos[..., 0] - self.map_sdf_origin[0]) / self.map_sdf_res
+            gy = (pos[..., 1] - self.map_sdf_origin[1]) / self.map_sdf_res
+            nx, ny = self.map_sdf_grid.shape
+            gx_c = jnp.clip(gx, 0.0, nx - 1.001)
+            gy_c = jnp.clip(gy, 0.0, ny - 1.001)
+            ix0 = jnp.floor(gx_c).astype(jnp.int32)
+            iy0 = jnp.floor(gy_c).astype(jnp.int32)
+            ix1 = jnp.minimum(ix0 + 1, nx - 1)
+            iy1 = jnp.minimum(iy0 + 1, ny - 1)
+            fx = gx_c - ix0
+            fy = gy_c - iy0
+            v00 = self.map_sdf_grid[ix0, iy0]
+            v10 = self.map_sdf_grid[ix1, iy0]
+            v01 = self.map_sdf_grid[ix0, iy1]
+            v11 = self.map_sdf_grid[ix1, iy1]
+            sdf_val = (
+                (1.0 - fx) * (1.0 - fy) * v00
+                + fx * (1.0 - fy) * v10
+                + (1.0 - fx) * fy * v01
+                + fx * fy * v11
+            )  # (M, H)
+            road_viol = jnp.maximum(-sdf_val, 0.0)
+            min_road_margin = jnp.min(sdf_val, axis=1)  # (M,)
+            road_cost = (
+                jnp.sum(road_viol > 0.0, axis=1) * self.road_weight
+                + jnp.sum(road_viol ** 2, axis=1) * self.road_weight
+            )
+        else:
+            y_discs = discs[..., 1]  # (M, H, 8)
+            r_b = disc_r[None, None, :]
+            viol_lo = jnp.maximum(self.lane_y_min - (y_discs - r_b), 0.0)
+            viol_hi = jnp.maximum((y_discs + r_b) - self.lane_y_max, 0.0)
+            road_viol = viol_lo + viol_hi
+            min_road_margin = jnp.min(
+                jnp.minimum(
+                    y_discs - r_b - self.lane_y_min,
+                    self.lane_y_max - (y_discs + r_b),
+                ),
+                axis=(1, 2),
+            )
+            road_cost = (
+                jnp.sum(road_viol > 0.0, axis=(1, 2)) * self.road_weight
+                + jnp.sum(road_viol ** 2, axis=(1, 2)) * self.road_weight
+            )
 
         # 3. Jackknife hitch-angle limit (|yaw_tractor - yaw_trailer| <= 65 deg)
         hitch_abs = jnp.abs(wrap_angle(yaw1 - yaw2))  # (M, H)
@@ -475,12 +510,13 @@ jax.tree_util.register_dataclass(
         "initial_state", "goal_x", "target_lane_y", "cruise_speed",
         "lane_y_min", "lane_y_max", "obstacles", "obstacle_radii",
         "obstacle_velocities", "obstacle_yaws", "obstacle_sizes",
+        "map_sdf_grid", "map_sdf_origin",
         "safe_margin", "collision_weight",
         "margin_weight", "road_weight", "hitch_weight", "lat_accel_weight",
         "lane_weight", "speed_weight", "yaw_weight", "comfort_weight",
         "prior_weight", "box_weight",
     ],
-    meta_fields=["model"],
+    meta_fields=["model", "map_sdf_res"],
 )
 
 
