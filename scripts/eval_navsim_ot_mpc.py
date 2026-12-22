@@ -476,6 +476,11 @@ def main() -> None:
         default=None,
         help="Optional .npz exported by scripts/export_drivor_priors.py",
     )
+    parser.add_argument(
+        "--dump-trajs",
+        default=None,
+        help="Optional .npz path to save planned world trajectories for official map DAC scoring",
+    )
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
@@ -531,16 +536,20 @@ def main() -> None:
     names = (raw_name, mppi_name, ot_name)
     agg: dict[str, list[dict[str, float]]] = {k: [] for k in names}
     times: dict[str, list[float]] = {k: [] for k in names}
+    dumped: dict[str, list[np.ndarray]] = {k: [] for k in names}
+    dumped_tokens: list[str] = []
 
     for idx, (start, future) in enumerate(scenes):
         priors_world, rel_t = get_priors(start)
         obs_world = _extract_obstacles_world(start)
+        dumped_tokens.append(start.token)
 
         # 1. Raw top-1 prior
         t0 = time.perf_counter()
         raw_traj = priors_world[0]
         times[raw_name].append((time.perf_counter() - t0) * 1e3)
         agg[raw_name].append(score_pdm(raw_traj, start, future))
+        dumped[raw_name].append(raw_traj.astype(np.float32))
 
         # 2. MPPI post-processing
         mppi_traj, mppi_ms = run_mppi_one_scene(
@@ -549,6 +558,7 @@ def main() -> None:
         )
         times[mppi_name].append(mppi_ms)
         agg[mppi_name].append(score_pdm(mppi_traj, start, future))
+        dumped[mppi_name].append(mppi_traj.astype(np.float32))
 
         # 3. OT-MPC (SCD) post-processing
         otmpc_adapter.reset()
@@ -559,7 +569,22 @@ def main() -> None:
             lane_y_bounds_local=(-CORRIDOR_HALF_WIDTH, CORRIDOR_HALF_WIDTH),
         )
         times[ot_name].append(res.infer_ms)
-        agg[ot_name].append(score_pdm(_resample_40_to_8(res.trajectory_world), start, future))
+        ot_traj = _resample_40_to_8(res.trajectory_world)
+        agg[ot_name].append(score_pdm(ot_traj, start, future))
+        dumped[ot_name].append(ot_traj.astype(np.float32))
+
+    if args.dump_trajs:
+        dump_path = Path(args.dump_trajs)
+        dump_path.parent.mkdir(parents=True, exist_ok=True)
+        payload: dict[str, np.ndarray] = {
+            "frame_tokens": np.asarray(dumped_tokens),
+            "planner_names": np.asarray(names),
+        }
+        for name in names:
+            payload[f"traj__{name}"] = np.stack(dumped[name], axis=0)
+            payload[f"ms__{name}"] = np.asarray(times[name], dtype=np.float32)
+        np.savez_compressed(dump_path, **payload)
+        print(f"Saved planned trajectories to {dump_path}")
 
     header = (
         f"{'planner':<14} {'scenes':>6} {'PDM':>7} {'NC':>7} {'DAC':>7} "
