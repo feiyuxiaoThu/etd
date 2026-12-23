@@ -44,7 +44,7 @@ void TrailerHitchObserver::Reset(float yaw1_rad, float lidar_angle_deg,
   initialized_ = true;
 }
 
-float TrailerHitchObserver::Update(float timestamp_s, float yaw1_rad,
+float TrailerHitchObserver::Update(double timestamp_s, float yaw1_rad,
                                    float speed_mps, float lidar_angle_deg,
                                    int lidar_flag) {
   if (!initialized_) {
@@ -54,10 +54,20 @@ float TrailerHitchObserver::Update(float timestamp_s, float yaw1_rad,
     return hitch_rad_;
   }
 
-  const float dt = std::max(timestamp_s - last_t_, 1e-3f);
+  const float dt = static_cast<float>(timestamp_s - last_t_);
+  const float dth1 = wrap_angle(yaw1_rad - last_yaw1_);
+  // Guard against localization re-init / yaw-source switch / large time gaps
+  if (dt <= 0.0f || dt > 0.5f || std::abs(dth1) > 0.35f) {
+    yaw2_rad_ = wrap_angle(yaw1_rad - hitch_rad_);
+    last_t_ = timestamp_s;
+    last_yaw1_ = yaw1_rad;
+    last_v_ = speed_mps;
+    consist_buf_.clear();
+    return hitch_rad_;
+  }
   const float v_avg = 0.5f * (last_v_ + speed_mps);
   const float yaw2_pred = StepTrailerRK4(
-      last_yaw1_, yaw1_rad, yaw2_rad_, v_avg, dt,
+      last_yaw1_, yaw1_rad, yaw2_rad_, v_avg, std::max(dt, 1e-3f),
       cfg_.trailer_wheelbase, cfg_.hitch_offset);
   const float h_pred = wrap_angle(yaw1_rad - yaw2_pred);
 

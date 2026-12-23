@@ -24,7 +24,7 @@ class TrailerHitchObserver {
   void Reset(float yaw1_rad, float lidar_angle_deg = 0.0f, int lidar_flag = 0);
 
   // Advance by one localization/LiDAR tick and return fused hitch = yaw1 - yaw2 (rad).
-  float Update(float timestamp_s, float yaw1_rad, float speed_mps,
+  float Update(double timestamp_s, float yaw1_rad, float speed_mps,
                float lidar_angle_deg, int lidar_flag);
 
   float hitch_rad() const { return hitch_rad_; }
@@ -38,7 +38,7 @@ class TrailerHitchObserver {
  private:
   Config cfg_;
   bool initialized_ = false;
-  float last_t_ = 0.0f;
+  double last_t_ = 0.0;
   float last_yaw1_ = 0.0f;
   float last_v_ = 0.0f;
   float yaw2_rad_ = 0.0f;

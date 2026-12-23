@@ -5,11 +5,14 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
 
 # Default architectures: sm_86 (RTX 3080 Ti) and sm_87 (Jetson Orin)
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES 86)
 endif()
+
+find_package(CUDAToolkit REQUIRED)
 
 option(OTMPC_BUILD_TESTS "Build parity test and KPI benchmark" ON)
 option(OTMPC_BUILD_GAEART_COMPONENT "Build GaeaRT/CyberRT onboard component (requires GaeaRT SDK)" OFF)
@@ -28,7 +31,9 @@ add_library(otmpc SHARED
 
 target_include_directories(otmpc
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CUDAToolkit_INCLUDE_DIRS}
 )
 
 target_compile_options(otmpc PRIVATE
@@ -50,11 +55,44 @@ if(OTMPC_BUILD_TESTS)
 endif()
 
 if(OTMPC_BUILD_GAEART_COMPONENT)
+  set(RINA_ROOT "/rina" CACHE PATH "Path to GaeaRT/Rina deployment root")
+  set(GAEA_DEPS_ROOT "/opt/gaea/deps" CACHE PATH "Path to /opt/gaea/deps inside Docker")
+  find_library(PROTOBUF_LIB NAMES protobuf PATHS ${GAEA_DEPS_ROOT}/lib NO_DEFAULT_PATH REQUIRED)
+  find_library(GFLAGS_LIB NAMES gflags PATHS ${GAEA_DEPS_ROOT}/lib NO_DEFAULT_PATH REQUIRED)
+  find_library(GLOG_LIB NAMES glog PATHS ${GAEA_DEPS_ROOT}/lib NO_DEFAULT_PATH REQUIRED)
+  find_library(GAEA_LIB NAMES gaea PATHS ${RINA_ROOT}/lib NO_DEFAULT_PATH REQUIRED)
+  find_library(GAEA_PROTO_LIB NAMES gaea_proto PATHS ${RINA_ROOT}/lib NO_DEFAULT_PATH REQUIRED)
+  find_library(RINA_COMMON_LIB NAMES rina_messages_common PATHS ${RINA_ROOT}/lib NO_DEFAULT_PATH REQUIRED)
+  find_library(RINA_LOC_LIB NAMES rina_messages_localization PATHS ${RINA_ROOT}/lib NO_DEFAULT_PATH REQUIRED)
+  find_library(RINA_PERC_LIB NAMES rina_messages_perception PATHS ${RINA_ROOT}/lib NO_DEFAULT_PATH REQUIRED)
+  find_library(RINA_PLANNER_LIB NAMES rina_messages_planner PATHS ${RINA_ROOT}/lib NO_DEFAULT_PATH REQUIRED)
+
   add_library(otmpc_gaeart_component SHARED
     adapters/gaeart/otmpc_component.cpp
   )
-  target_link_libraries(otmpc_gaeart_component PRIVATE otmpc gflags glog)
-  target_include_directories(otmpc_gaeart_component PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/adapters/gaeart
+  target_include_directories(otmpc_gaeart_component
+    BEFORE PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/adapters/gaeart
+      ${RINA_ROOT}/include
+      ${RINA_ROOT}/include/rina_messages
+      ${GAEA_DEPS_ROOT}/include
+  )
+  target_link_libraries(otmpc_gaeart_component
+    PRIVATE
+      otmpc
+      ${GAEA_LIB}
+      ${GAEA_PROTO_LIB}
+      ${RINA_COMMON_LIB}
+      ${RINA_LOC_LIB}
+      ${RINA_PERC_LIB}
+      ${RINA_PLANNER_LIB}
+      ${PROTOBUF_LIB}
+      ${GFLAGS_LIB}
+      ${GLOG_LIB}
+  )
+  set_target_properties(otmpc_gaeart_component PROPERTIES
+    BUILD_RPATH "${RINA_ROOT}/lib:${GAEA_DEPS_ROOT}/lib:\$ORIGIN"
+    INSTALL_RPATH "/rina/lib:/opt/gaea/deps/lib:\$ORIGIN"
   )
 endif()

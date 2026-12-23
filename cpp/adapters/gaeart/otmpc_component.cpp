@@ -137,7 +137,7 @@ bool OTMPCComponent::Proc(
     ax0 = std::clamp(static_cast<float>(pose_snap->linear_acceleration_vrf().x()),
                      solver_->params().a_min, solver_->params().a_max);
     // Pure RK4 propagation when LiDAR trailer angle channel is not subscribed
-    hitch_rad = hitch_observer_.Update(static_cast<float>(ts), yaw_enu, v0, 0.0f, 0);
+    hitch_rad = hitch_observer_.Update(ts, yaw_enu, v0, 0.0f, 0);
   }
   input.ego = {0.0f, 0.0f, 0.0f, v0, ax0, 0.0f, -hitch_rad};
   input.cruise_speed = v0;

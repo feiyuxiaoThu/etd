@@ -219,3 +219,6 @@ datasets/
 *.jpg
 *.jpeg
 *.npzcpp/build/
+cpp/build_docker/
+cpp/.docker_deps/
+cpp/replay_out/
