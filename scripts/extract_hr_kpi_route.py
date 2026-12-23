@@ -75,17 +75,19 @@ def _step_trailer_rk4(
 
 
 def _extract_yaw_from_pose(msg) -> float:
-    h = float(getattr(msg, "heading", 0.0))
-    if abs(h) > 1e-9:
-        return _wrap(h)
+    """Extract unambiguous ENU yaw in radians from ``orientation`` quaternion first."""
     ori = getattr(msg, "orientation", None)
     if ori is not None:
         qx = float(getattr(ori, "qx", 0.0))
         qy = float(getattr(ori, "qy", 0.0))
         qz = float(getattr(ori, "qz", 0.0))
-        qw = float(getattr(ori, "qw", 1.0))
-        return math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
-    return 0.0
+        qw = float(getattr(ori, "qw", 0.0))
+        if qx * qx + qy * qy + qz * qz + qw * qw > 1e-6:
+            return math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+    h = float(getattr(msg, "heading", 0.0))
+    if abs(h) > 2.0 * math.pi:
+        h = math.radians(h)
+    return _wrap(h)
 
 
 def _extract_guard_traj(msg, n_pts: int = 8) -> np.ndarray:
@@ -316,15 +318,21 @@ def validate_rk4_vs_lidar(slices: list[dict]) -> dict:
         if float(np.max(ego[:, 3])) < 1.0:
             continue
         for sign, bucket in ((1.0, errs_pos), (-1.0, errs_neg)):
-            yaw2 = _wrap(float(ego[0, 2]) - sign * float(raw[0]))
-            for i in range(1, len(t)):
+            flg = s["trailer_flag"]
+            yaw2 = None
+            for i in range(len(t)):
+                if flg[i] == 0 or abs(raw[i]) <= 1e-5:
+                    yaw2 = None
+                    continue
+                if yaw2 is None or i == 0:
+                    yaw2 = _wrap(float(ego[i, 2]) - sign * float(raw[i]))
+                    continue
                 dt = max(float(t[i] - t[i - 1]), 1e-3)
                 v_avg = 0.5 * float(ego[i - 1, 3] + ego[i, 3])
                 yaw2 = _step_trailer_rk4(float(ego[i - 1, 2]), float(ego[i, 2]), yaw2, v_avg, dt)
                 pred_hitch = _wrap(float(ego[i, 2]) - yaw2)
                 meas_hitch = sign * float(raw[i])
-                if abs(raw[i]) > 1e-5:
-                    bucket.append(abs(math.degrees(_wrap(pred_hitch - meas_hitch))))
+                bucket.append(abs(math.degrees(_wrap(pred_hitch - meas_hitch))))
 
     e_pos = np.asarray(errs_pos, dtype=np.float64)
     e_neg = np.asarray(errs_neg, dtype=np.float64)
