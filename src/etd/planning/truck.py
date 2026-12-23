@@ -46,35 +46,44 @@ def wrap_angle(angle: jnp.ndarray) -> jnp.ndarray:
 
 
 class TruckModel(NamedTuple):
-    """49t articulated tractor + 13m semi-trailer kinematic model.
+    """49t ``robotruck`` articulated tractor + 13m semi-trailer kinematic model.
 
-    Parameters match ``configs/vehicles/articulated_truck.yaml``
-    (``profile_id: articulated_truck_49t_v1``).
+    Defaults match the real vehicle configuration ``vehicle_param.yaml``
+    (``vehicle_type: "robotruck"``):
+
+    * Tractor: length 7.5 m = 1.521 (front) + 4.475 (wheelbase) + 1.504 (rear),
+      envelope width 3.056 m, coupling 0.326 m *ahead* of rear axle
+      (``hitch_offset = -0.326`` with aft-positive convention).
+    * Trailer: length 13.0 m = 1.355 (front-to-kingpin) + 8.095 (wheelbase)
+      + 3.55 (rear overhang), width 2.55 m.
+    * Steering: ratio 24.5, max wheel angle ``1000 deg / 24.5 = 0.712 rad``,
+      steering lag ``dead_time + rise_time = 0.27 s``.
 
     State is ``(px, py, yaw_tractor, v, a, steer, yaw_trailer)``, shape ``(7,)``.
     Control is normalized ``(a_cmd, steer_cmd) in [-1, 1]^2``.
     """
 
     tractor_length: float = 7.5
-    tractor_width: float = 3.056         # tractor_envelope_width_m
-    tractor_wheelbase: float = 3.8
+    tractor_width: float = 3.056         # vehicle_width (envelope incl. mirrors)
+    tractor_wheelbase: float = 4.475     # wheelbase
     tractor_rear_overhang: float = 1.504
-    hitch_offset: float = 0.5
+    hitch_offset: float = -0.326         # hitch_to_rear_axle (aft positive; -0.326 = ahead)
     trailer_length: float = 13.0
     trailer_width: float = 2.55
-    trailer_wheelbase: float = 9.0
-    trailer_rear_overhang: float = 2.75
+    trailer_wheelbase: float = 8.095
+    trailer_rear_overhang: float = 3.55
     dt: float = 0.1
     v_min: float = 0.0
-    v_max: float = 15.0
+    v_max: float = 22.2                  # 80 km/h highway cap
     a_min: float = -4.0
     a_max: float = 1.5
-    steer_max: float = 0.52
+    steer_max: float = math.radians(1000.0 / 24.5)  # ~0.712 rad (40.8 deg)
     jerk_max: float = 2.5
     steer_rate_max: float = 0.35
     brake_lag_tau: float = 0.35
+    steer_lag_tau: float = 0.27          # dead_time (0.1) + rise_time (0.17)
     max_hitch_angle: float = math.radians(65.0)
-    a_lat_max: float = 2.5
+    a_lat_max: float = 2.0               # loaded heavy-truck comfort/rollover guard
 
     @property
     def tractor_disc_radius(self) -> float:
@@ -204,8 +213,11 @@ class TruckModel(NamedTuple):
         )
 
         steer_cmd = u[1] * self.steer_max
+        # First-order steering lag (dead_time + rise_time) combined with rate limit.
+        alpha_steer = self.dt / (self.steer_lag_tau + self.dt)
+        steer_lagged = steer + alpha_steer * (steer_cmd - steer)
         dsteer = jnp.clip(
-            steer_cmd - steer,
+            steer_lagged - steer,
             -self.steer_rate_max * self.dt,
             self.steer_rate_max * self.dt,
         )

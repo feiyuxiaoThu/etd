@@ -156,7 +156,7 @@ def test_truck_model_enforces_jerk_steer_rate_and_brake_lag():
 
 def test_trailer_rk4_matches_reference_kinematics():
     """JAX RK4 trailer yaw matches planning_rollout_runner formula."""
-    model = TruckModel()
+    model = TruckModel(trailer_wheelbase=9.0, hitch_offset=0.5)
     yaw1_start = jnp.float32(0.0)
     yaw1_end = jnp.float32(0.12)
     yaw2 = jnp.float32(-0.05)
