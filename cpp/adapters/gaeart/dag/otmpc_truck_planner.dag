@@ -1,0 +1,14 @@
+module_config {
+  module_library: "/workspace/etd/cpp/build/libotmpc_gaeart_component.so"
+  components {
+    class_name : "OTMPCComponent"
+    config {
+      name : "otmpc_truck_planner"
+      flag_file_path: "/workspace/etd/cpp/adapters/gaeart/conf/otmpc_gflags.conf"
+      readers {
+        channel: "/hirain/perception/lidar_tracking_obstacles"
+        pending_queue_size: 200
+      }
+    }
+  }
+}

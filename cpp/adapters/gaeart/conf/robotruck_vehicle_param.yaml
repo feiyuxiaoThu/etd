@@ -1,0 +1,21 @@
+# Real HR robotruck parameters synced from onboard vehicle_param.yaml
+has_trailer: 1
+wheelbase: 4.475
+vehicle_length: 7.5
+vehicle_width: 3.056
+rear_overhang: 1.504
+hitch_to_rear_axle: -0.326
+trailer_length: 13.0
+trailer_width: 2.55
+trailer_wheelbase: 8.095
+trailer_rear_overhang: 3.55
+steer_ratio: 24.5
+max_steer_angle: 1000.0
+steering_dead_time: 0.1
+steering_rise_time: 0.17
+tau_accel: 0.35
+v_max: 15.0
+a_min: -4.0
+a_max: 1.5
+a_lat_max: 2.5
+max_hitch_angle_deg: 65.0

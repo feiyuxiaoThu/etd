@@ -12,12 +12,15 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
 endif()
 
 option(OTMPC_BUILD_TESTS "Build parity test and KPI benchmark" ON)
+option(OTMPC_BUILD_GAEART_COMPONENT "Build GaeaRT/CyberRT onboard component (requires GaeaRT SDK)" OFF)
 
 add_library(otmpc SHARED
   src/bspline.cpp
   src/hitch_observer.cpp
   src/priors_cpu.cpp
   src/solver.cpp
+  src/yaml_loader.cpp
+  src/c_api.cpp
   cuda/corridor_sdf.cu
   cuda/rollout_eval.cu
   cuda/sinkhorn.cu
@@ -44,4 +47,14 @@ if(OTMPC_BUILD_TESTS)
 
   add_executable(bench_kpi tests/bench_kpi.cpp)
   target_link_libraries(bench_kpi PRIVATE otmpc)
+endif()
+
+if(OTMPC_BUILD_GAEART_COMPONENT)
+  add_library(otmpc_gaeart_component SHARED
+    adapters/gaeart/otmpc_component.cpp
+  )
+  target_link_libraries(otmpc_gaeart_component PRIVATE otmpc gflags glog)
+  target_include_directories(otmpc_gaeart_component PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/adapters/gaeart
+  )
 endif()
