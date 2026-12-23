@@ -43,6 +43,82 @@ from etd.planning.truck import (
 GUARD_REL_TIMES = jnp.array([0.5 * (i + 1) for i in range(8)], dtype=jnp.float32)
 
 
+# Ego-Local 2D curved corridor SDF grid parameters (meters)
+SDF_X_MIN, SDF_X_MAX = -24.0, 56.0
+SDF_Y_MIN, SDF_Y_MAX = -24.0, 24.0
+SDF_RES = 0.5
+_GRID_X = np.arange(SDF_X_MIN, SDF_X_MAX, SDF_RES, dtype=np.float32) + 0.5 * SDF_RES
+_GRID_Y = np.arange(SDF_Y_MIN, SDF_Y_MAX, SDF_RES, dtype=np.float32) + 0.5 * SDF_RES
+_GX, _GY = np.meshgrid(_GRID_X, _GRID_Y, indexing="ij")  # (160, 96)
+_SDF_ORIGIN = jnp.array([SDF_X_MIN, SDF_Y_MIN], dtype=jnp.float32)
+
+
+def build_corridor_map_sdf(
+    centerlines: np.ndarray,
+    lane_half_width: float = 3.25,
+) -> np.ndarray | None:
+    """Build Ego-Local 2D signed distance grid from curved ``route_centerlines`` ``(L, P, 2)``.
+
+    Positive inside the drivable corridor (distance to corridor boundary), negative outside.
+    Returns ``None`` if no valid centerline segments exist.
+    """
+    segs_a: list[np.ndarray] = []
+    segs_b: list[np.ndarray] = []
+    for lane in centerlines:
+        valid = np.all(np.isfinite(lane), axis=-1)
+        pts = lane[valid]
+        if len(pts) >= 2:
+            segs_a.append(pts[:-1])
+            segs_b.append(pts[1:])
+    if not segs_a:
+        return None
+    a = np.concatenate(segs_a, axis=0)  # (S, 2)
+    b = np.concatenate(segs_b, axis=0)  # (S, 2)
+    ab = b - a                          # (S, 2)
+    ab2 = np.maximum(np.sum(ab * ab, axis=-1), 1e-6)  # (S,)
+
+    px = _GX[:, :, None] - a[None, None, :, 0]
+    py = _GY[:, :, None] - a[None, None, :, 1]
+    proj = px * ab[None, None, :, 0] + py * ab[None, None, :, 1]
+    t = np.clip(proj / ab2[None, None, :], 0.0, 1.0)
+    dx = px - t * ab[None, None, :, 0]
+    dy = py - t * ab[None, None, :, 1]
+    min_d = np.sqrt(np.min(dx * dx + dy * dy, axis=-1))  # (160, 96)
+    return (lane_half_width - min_d).astype(np.float32)
+
+
+def filter_ego_self_obstacles(
+    obs: np.ndarray,
+    ego_local: jnp.ndarray,
+    model: TruckModel,
+) -> tuple[np.ndarray, int]:
+    """Filter LiDAR OBBs that interpenetrate ego tractor+trailer at t=0 (self-detections)."""
+    discs = np.asarray(model.footprint_centers(ego_local[:2], ego_local[2], ego_local[6]))
+    radii = np.asarray(model.disc_radii)
+    out = obs.copy()
+    n_filtered = 0
+    for k in range(len(out)):
+        ox, oy, vx, vy, th, ol, ow = out[k]
+        if ox > 500.0 or oy > 500.0:
+            continue
+        c, s = math.cos(float(th)), math.sin(float(th))
+        dx = discs[:, 0] - float(ox)
+        dy = discs[:, 1] - float(oy)
+        lx = dx * c + dy * s
+        ly = -dx * s + dy * c
+        qx = np.abs(lx) - 0.5 * max(float(ol), 0.3)
+        qy = np.abs(ly) - 0.5 * max(float(ow), 0.3)
+        outside = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0))
+        inside = np.minimum(np.maximum(qx, qy), 0.0)
+        min_gap = float(np.min((outside + inside) - radii))
+        rel_speed = math.hypot(float(vx), float(vy))
+        if min_gap < 0.05 and rel_speed < 2.0:
+            out[k, :2] = 1e4
+            out[k, 2:4] = 0.0
+            n_filtered += 1
+    return out, n_filtered
+
+
 def _eval_rollout_metrics(
     scenario: TruckScenario,
     ego_local: jnp.ndarray,
@@ -121,26 +197,47 @@ def main() -> None:
         default=1.0,
         help="Sign for trailer yaw2 = sign * hitch_rad (-1: yaw1-yaw2, +1: yaw2-yaw1)",
     )
+    parser.add_argument(
+        "--lane-half-width",
+        type=float,
+        default=3.25,
+        help="Half-width (m) of curved corridor around route_centerlines",
+    )
+    parser.add_argument(
+        "--hard-slices-only",
+        action="store_true",
+        help="Evaluate only on the top GuardModel-active curved slices (113000/112600/113500)",
+    )
     args = parser.parse_args()
 
     data = np.load(args.cache, allow_pickle=False)
     ego_all = data["ego"]                         # (N, 5): x, y, yaw, speed, ax
-    tr_ang = data["trailer_angle_raw"]            # (N,) deg
-    tr_flg = data["trailer_flag"]                 # (N,)
+    hitch_fused = data["trailer_hitch_fused"]     # (N,) rad, yaw1 - yaw2 (RK4+LiDAR gated)
     guard_all = data["guard_traj"]                # (N, 8, 4) in base_link
     obs_all = data["obstacles"]                   # (N, 16, 7) in base_link
     road_all = data["road_bounds"]                # (N, 2)
+    cl_all = data["route_centerlines"]            # (N, 3, 24, 2) in base_link
+    slice_ids = data["slice_ids"]
+    slice_offsets = data["slice_offsets"]
 
     # Select moving frames with valid recorded GuardModel trajectory and nearby obstacles.
     guard_ok = np.all(np.isfinite(guard_all), axis=(1, 2))
     obs_dist = np.min(np.linalg.norm(obs_all[:, :, :2], axis=-1), axis=1)
     moving = ego_all[:, 3] >= 1.5
     near_obs = obs_dist <= 35.0
-    cand_idx = np.flatnonzero(guard_ok & moving & near_obs)
+    mask = guard_ok & moving & near_obs
+    if args.hard_slices_only:
+        hard_set = {"20261214113000", "20261214112600", "20261214113500"}
+        hard_mask = np.zeros(len(ego_all), dtype=bool)
+        for si, sid in enumerate(slice_ids):
+            if str(sid) in hard_set:
+                hard_mask[int(slice_offsets[si]) : int(slice_offsets[si + 1])] = True
+        mask = mask & hard_mask
+    cand_idx = np.flatnonzero(mask)
     sel_idx = cand_idx[:: max(args.stride, 1)][: args.max_frames]
     print(
         f"Selected {len(sel_idx)} moving GuardModel KPI frames with obstacles <=35m "
-        f"(pool={len(cand_idx)} / total={len(ego_all)})"
+        f"(pool={len(cand_idx)} / total={len(ego_all)}, hard_only={args.hard_slices_only})"
     )
     if len(sel_idx) == 0:
         raise RuntimeError("No valid moving GuardModel frames found in cache")
@@ -165,31 +262,39 @@ def main() -> None:
     otmpc = OTMPCTruckPostProcessor(cfg)
     basis = otmpc.basis
 
+    total_self_filtered = 0
+
     def _build_frame(fi: int):
+        nonlocal total_self_filtered
         v0 = float(ego_all[fi, 3])
         ax0 = float(np.clip(ego_all[fi, 4], model.a_min, model.a_max))
-        # Use measured LiDAR hitch angle (deg -> rad) when valid.
-        hitch_rad = (
-            math.radians(float(tr_ang[fi])) if int(tr_flg[fi]) != 0 else 0.0
-        )
+        # Use innovation-gated RK4+LiDAR fused hitch angle (yaw1 - yaw2 in rad).
+        # In ego-local frame (yaw1 = 0), yaw2 = -hitch_fused.
+        h_rad = float(hitch_fused[fi])
         ego_local = jnp.array(
-            [0.0, 0.0, 0.0, v0, ax0, 0.0, args.hitch_sign * hitch_rad],
+            [0.0, 0.0, 0.0, v0, ax0, 0.0, -h_rad],
             dtype=jnp.float32,
         )
         g_pts = guard_all[fi]  # (8, 4)
         cruise_v = max(float(np.nanmedian(g_pts[:, 3])), v0, 0.0)
-        obs = obs_all[fi]      # (16, 7): x, y, vx, vy, theta, L, W
+        obs_clean, n_filt = filter_ego_self_obstacles(obs_all[fi], ego_local, model)
+        total_self_filtered += n_filt
         y_min, y_max = float(road_all[fi, 0]), float(road_all[fi, 1])
+        sdf_np = build_corridor_map_sdf(cl_all[fi], lane_half_width=args.lane_half_width)
+        sdf_grid = jnp.asarray(sdf_np) if sdf_np is not None else None
         scen = TruckScenario(
             initial_state=ego_local,
             cruise_speed=cruise_v,
             lane_y_min=y_min,
             lane_y_max=y_max,
-            obstacles=jnp.asarray(obs[:, :2]),
-            obstacle_radii=jnp.zeros((obs.shape[0],), dtype=jnp.float32),
-            obstacle_velocities=jnp.asarray(obs[:, 2:4]),
-            obstacle_yaws=jnp.asarray(obs[:, 4]),
-            obstacle_sizes=jnp.asarray(np.maximum(obs[:, 5:7], 0.3)),
+            obstacles=jnp.asarray(obs_clean[:, :2]),
+            obstacle_radii=jnp.zeros((obs_clean.shape[0],), dtype=jnp.float32),
+            obstacle_velocities=jnp.asarray(obs_clean[:, 2:4]),
+            obstacle_yaws=jnp.asarray(obs_clean[:, 4]),
+            obstacle_sizes=jnp.asarray(np.maximum(obs_clean[:, 5:7], 0.3)),
+            map_sdf_grid=sdf_grid,
+            map_sdf_origin=_SDF_ORIGIN if sdf_grid is not None else None,
+            map_sdf_res=SDF_RES,
             model=model,
             safe_margin=0.5,
             prior_weight=1.0,

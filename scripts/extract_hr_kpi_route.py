@@ -154,6 +154,93 @@ def _extract_obstacles_local(msg, max_obs: int = 16) -> np.ndarray:
     return out
 
 
+def _extract_route_centerlines(
+    msg, max_lanes: int = 3, n_pts: int = 24,
+) -> np.ndarray:
+    """Extract up to ``max_lanes`` curved centerlines ``(max_lanes, n_pts, 2)`` in base_link."""
+    out = np.full((max_lanes, n_pts, 2), np.nan, dtype=np.float32)
+    cls = getattr(msg, "center_line", None) or []
+    lane_i = 0
+    for cl in cls:
+        if lane_i >= max_lanes:
+            break
+        raw_pts = getattr(cl, "point", None) or []
+        xy: list[tuple[float, float]] = []
+        for p in raw_pts:
+            pt = getattr(p, "point", p)
+            x = float(getattr(pt, "x", 0.0))
+            y = float(getattr(pt, "y", 0.0))
+            if -25.0 <= x <= 65.0 and abs(y) <= 45.0:
+                xy.append((x, y))
+        if len(xy) < 2:
+            continue
+        arr = np.asarray(xy, dtype=np.float32)
+        idx = np.linspace(0, len(arr) - 1, n_pts)
+        idx_lo = np.floor(idx).astype(np.int32)
+        idx_hi = np.minimum(idx_lo + 1, len(arr) - 1)
+        frac = (idx - idx_lo)[:, None]
+        out[lane_i] = (1.0 - frac) * arr[idx_lo] + frac * arr[idx_hi]
+        lane_i += 1
+    return out
+
+
+def fuse_trailer_hitch_rk4(
+    ego: np.ndarray,
+    tr_ang_deg: np.ndarray,
+    tr_flg: np.ndarray,
+    timestamps: np.ndarray,
+    lidar_sign: float = -1.0,
+    max_valid_deg: float = 58.0,
+    gate_deg: float = 15.0,
+    alpha: float = 0.20,
+) -> np.ndarray:
+    """Innovation-gated RK4 + LiDAR complementary observer for hitch = yaw1 - yaw2 (rad).
+
+    Rejects single-frame / burst ``±65°`` LiDAR saturation spikes while staying
+    smoothly locked to real yard turns via the verified ``robotruck`` RK4 ODE.
+    """
+    n = len(ego)
+    hitch = np.zeros((n,), dtype=np.float32)
+    if n == 0:
+        return hitch
+    # Initialize yaw2 from first non-saturated valid reading if near start, else straight.
+    yaw2 = float(ego[0, 2])
+    if tr_flg[0] != 0 and abs(float(tr_ang_deg[0])) < max_valid_deg:
+        yaw2 = _wrap(float(ego[0, 2]) - lidar_sign * math.radians(float(tr_ang_deg[0])))
+    hitch[0] = _wrap(float(ego[0, 2]) - yaw2)
+
+    consist_buf: list[float] = []
+    for i in range(1, n):
+        dt = max(float(timestamps[i] - timestamps[i - 1]), 1e-3)
+        v_avg = 0.5 * float(ego[i - 1, 3] + ego[i, 3])
+        yaw1_prev = float(ego[i - 1, 2])
+        yaw1_curr = float(ego[i, 2])
+        yaw2_pred = _step_trailer_rk4(yaw1_prev, yaw1_curr, yaw2, v_avg, dt)
+        h_pred = _wrap(yaw1_curr - yaw2_pred)
+
+        raw_d = float(tr_ang_deg[i])
+        if int(tr_flg[i]) != 0 and abs(raw_d) < max_valid_deg:
+            z = lidar_sign * math.radians(raw_d)
+            consist_buf.append(z)
+            if len(consist_buf) > 5:
+                consist_buf.pop(0)
+            innov = _wrap(z - h_pred)
+            stable = (
+                len(consist_buf) == 5
+                and (max(consist_buf) - min(consist_buf)) <= math.radians(6.0)
+            )
+            if abs(innov) <= math.radians(gate_deg) or stable:
+                h_fused = _wrap(h_pred + alpha * innov)
+                yaw2 = _wrap(yaw1_curr - h_fused)
+            else:
+                yaw2 = yaw2_pred
+        else:
+            consist_buf.clear()
+            yaw2 = yaw2_pred
+        hitch[i] = _wrap(yaw1_curr - yaw2)
+    return hitch
+
+
 def _extract_road_y_bounds(msg) -> tuple[float, float]:
     """Estimate local drivable corridor [y_min, y_max] from road_edge polylines."""
     edges = getattr(msg, "road_edge", None) or []
@@ -200,6 +287,7 @@ def parse_one_record(rec_path: Path, max_obs: int = 16) -> dict | None:
     obs_val: list[np.ndarray] = []
     road_t: list[float] = []
     road_val: list[tuple[float, float]] = []
+    cl_val: list[np.ndarray] = []
 
     rec = Record(str(rec_path))
     for topic, msg, t_ns in rec.read_messages(topics=list(CHANNELS)):
@@ -232,6 +320,7 @@ def parse_one_record(rec_path: Path, max_obs: int = 16) -> dict | None:
         elif topic == "/hirain/perception/corrected_route_line":
             road_t.append(ts)
             road_val.append(_extract_road_y_bounds(msg))
+            cl_val.append(_extract_route_centerlines(msg))
 
     if len(poses_t) < 20:
         return None
@@ -279,10 +368,17 @@ def parse_one_record(rec_path: Path, max_obs: int = 16) -> dict | None:
         obs = o_arr[o_idx]
 
     road = np.tile(np.array([-5.625, 5.625], dtype=np.float32), (n_t, 1))
+    centerlines = np.full((n_t, 3, 24, 2), np.nan, dtype=np.float32)
     r_idx = _nearest_idx(road_t)
     if r_idx is not None:
         r_arr = np.asarray(road_val, dtype=np.float32)
         road = r_arr[r_idx]
+        c_arr = np.stack(cl_val, axis=0)
+        centerlines = c_arr[r_idx]
+
+    hitch_fused = fuse_trailer_hitch_rk4(
+        ego, tr_ang, tr_flg, t_grid, lidar_sign=-1.0,
+    )
 
     return {
         "slice_id": rec_path.parent.name,
@@ -290,9 +386,11 @@ def parse_one_record(rec_path: Path, max_obs: int = 16) -> dict | None:
         "ego": ego,
         "trailer_angle_raw": tr_ang,
         "trailer_flag": tr_flg,
+        "trailer_hitch_fused": hitch_fused,
         "guard_traj": guard,
         "obstacles": obs,
         "road_bounds": road,
+        "route_centerlines": centerlines,
     }
 
 
@@ -417,9 +515,11 @@ def main() -> None:
         ego=np.concatenate([s["ego"] for s in slices], axis=0),
         trailer_angle_raw=np.concatenate([s["trailer_angle_raw"] for s in slices]),
         trailer_flag=np.concatenate([s["trailer_flag"] for s in slices]),
+        trailer_hitch_fused=np.concatenate([s["trailer_hitch_fused"] for s in slices]),
         guard_traj=np.concatenate([s["guard_traj"] for s in slices], axis=0),
         obstacles=np.concatenate([s["obstacles"] for s in slices], axis=0),
         road_bounds=np.concatenate([s["road_bounds"] for s in slices], axis=0),
+        route_centerlines=np.concatenate([s["route_centerlines"] for s in slices], axis=0),
     )
 
     # Rank top-10 hardest slices (high yaw turns + close obstacles + moving)

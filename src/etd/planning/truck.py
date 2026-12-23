@@ -313,10 +313,37 @@ class TruckScenario:
         )[:, None, None]
         return self.obstacles[None, :, :] + t * self.resolved_velocities[None, :, :]
 
+    def _sample_map_sdf(self, xy: jnp.ndarray) -> jnp.ndarray:
+        """Bilinearly sample Ego-Local ``map_sdf_grid`` at arbitrary ``(..., 2)`` points."""
+        assert self.map_sdf_grid is not None and self.map_sdf_origin is not None
+        gx = (xy[..., 0] - self.map_sdf_origin[0]) / self.map_sdf_res
+        gy = (xy[..., 1] - self.map_sdf_origin[1]) / self.map_sdf_res
+        nx, ny = self.map_sdf_grid.shape
+        gx_c = jnp.clip(gx, 0.0, nx - 1.001)
+        gy_c = jnp.clip(gy, 0.0, ny - 1.001)
+        ix0 = jnp.floor(gx_c).astype(jnp.int32)
+        iy0 = jnp.floor(gy_c).astype(jnp.int32)
+        ix1 = jnp.minimum(ix0 + 1, nx - 1)
+        iy1 = jnp.minimum(iy0 + 1, ny - 1)
+        fx = gx_c - ix0
+        fy = gy_c - iy0
+        v00 = self.map_sdf_grid[ix0, iy0]
+        v10 = self.map_sdf_grid[ix1, iy0]
+        v01 = self.map_sdf_grid[ix0, iy1]
+        v11 = self.map_sdf_grid[ix1, iy1]
+        return (
+            (1.0 - fx) * (1.0 - fy) * v00
+            + fx * (1.0 - fy) * v10
+            + (1.0 - fx) * fy * v01
+            + fx * fy * v11
+        )
+
     def road_margin(self, state: jnp.ndarray) -> jnp.ndarray:
         """Minimum signed margin from all 8 tractor+trailer discs to road edges."""
         discs = self.model.footprint_centers(state[:2], state[2], state[6])  # (8, 2)
         radii = self.model.disc_radii  # (8,)
+        if self.map_sdf_grid is not None and self.map_sdf_origin is not None:
+            return jnp.min(self._sample_map_sdf(discs) - radii)
         y_discs = discs[:, 1]
         margin_lo = y_discs - radii - self.lane_y_min
         margin_hi = self.lane_y_max - (y_discs + radii)
@@ -434,34 +461,14 @@ class TruckScenario:
         # 2. Road corridor boundary (DAC): real 2D Map SDF grid if available,
         # otherwise straight corridor bounds across all 8 tractor + trailer discs.
         if self.map_sdf_grid is not None and self.map_sdf_origin is not None:
-            # Bilinear interpolation of Ego-Local drivable-area SDF at tractor centers.
+            # Bilinear interpolation of Ego-Local drivable-area SDF across all 8 discs.
             # Positive = inside drivable area, negative = outside drivable area.
-            gx = (pos[..., 0] - self.map_sdf_origin[0]) / self.map_sdf_res
-            gy = (pos[..., 1] - self.map_sdf_origin[1]) / self.map_sdf_res
-            nx, ny = self.map_sdf_grid.shape
-            gx_c = jnp.clip(gx, 0.0, nx - 1.001)
-            gy_c = jnp.clip(gy, 0.0, ny - 1.001)
-            ix0 = jnp.floor(gx_c).astype(jnp.int32)
-            iy0 = jnp.floor(gy_c).astype(jnp.int32)
-            ix1 = jnp.minimum(ix0 + 1, nx - 1)
-            iy1 = jnp.minimum(iy0 + 1, ny - 1)
-            fx = gx_c - ix0
-            fy = gy_c - iy0
-            v00 = self.map_sdf_grid[ix0, iy0]
-            v10 = self.map_sdf_grid[ix1, iy0]
-            v01 = self.map_sdf_grid[ix0, iy1]
-            v11 = self.map_sdf_grid[ix1, iy1]
-            sdf_val = (
-                (1.0 - fx) * (1.0 - fy) * v00
-                + fx * (1.0 - fy) * v10
-                + (1.0 - fx) * fy * v01
-                + fx * fy * v11
-            )  # (M, H)
-            road_viol = jnp.maximum(-sdf_val, 0.0)
-            min_road_margin = jnp.min(sdf_val, axis=1)  # (M,)
+            sdf_discs = self._sample_map_sdf(discs) - disc_r[None, None, :]  # (M, H, 8)
+            road_viol = jnp.maximum(-sdf_discs, 0.0)
+            min_road_margin = jnp.min(sdf_discs, axis=(1, 2))  # (M,)
             road_cost = (
-                jnp.sum(road_viol > 0.0, axis=1) * self.road_weight
-                + jnp.sum(road_viol ** 2, axis=1) * self.road_weight
+                jnp.sum(road_viol > 0.0, axis=(1, 2)) * self.road_weight
+                + jnp.sum(road_viol ** 2, axis=(1, 2)) * self.road_weight
             )
         else:
             y_discs = discs[..., 1]  # (M, H, 8)
