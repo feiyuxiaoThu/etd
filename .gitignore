@@ -218,4 +218,4 @@ datasets/
 *.pdf
 *.jpg
 *.jpeg
-*.npz
+*.npzcpp/build/
