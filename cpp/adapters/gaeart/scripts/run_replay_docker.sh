@@ -36,7 +36,7 @@ docker run --rm --gpus all --ipc=private --shm-size=2g --entrypoint /bin/bash \
     mainboard -d /workspace/etd/cpp/adapters/gaeart/dag/otmpc_truck_planner.dag > /replay_out/mainboard.log 2>&1 &
     MB_PID=\$!
     sleep 3
-    gaea_recorder record -c /hirain/otmpc/planner/trajectories -o /replay_out/otmpc_out.record > /replay_out/rec.log 2>&1 &
+    gaea_recorder record -c /hirain/otmpc/planning/trajectory -c /hirain/otmpc/planner/trajectories -o /replay_out/otmpc_out.record > /replay_out/rec.log 2>&1 &
     REC_PID=\$!
     sleep 1
     gaea_recorder play -f /records/$REC_BASE -t $DURATION_SEC > /dev/null 2>&1 || true

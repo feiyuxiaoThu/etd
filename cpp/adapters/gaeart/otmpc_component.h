@@ -10,6 +10,7 @@
 #include "rina_messages/msgs/localization/global_pose.pb.h"
 #include "rina_messages/msgs/perception/perception_obstacle.pb.h"
 #include "rina_messages/msgs/planner/planner.pb.h"
+#include "rina_messages/msgs/planning/planning.pb.h"
 
 namespace otmpc {
 
@@ -37,6 +38,7 @@ class OTMPCComponent final
   std::shared_ptr<rina::gaea::Reader<rina::localization::GlobalPose>> pose_reader_;
   std::shared_ptr<rina::gaea::Reader<rina::planner::PlannerModelResult>> primary_e2e_reader_;
   std::shared_ptr<rina::gaea::Reader<rina::planner::PlannerModelResult>> guard_e2e_reader_;
+  std::shared_ptr<rina::gaea::Writer<rina::planning::ADCTrajectory>> adc_traj_writer_;
   std::shared_ptr<rina::gaea::Writer<rina::planner::PlannerModelResult>> traj_writer_;
 
   std::mutex state_mutex_;
