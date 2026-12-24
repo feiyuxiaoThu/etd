@@ -13,11 +13,13 @@
 
 namespace otmpc {
 
-// GaeaRT/CyberRT onboard Component sitting downstream of FlowDrive GuardModel.
+// GaeaRT/CyberRT onboard Unified Safety Guarantee Component for L4 Truck.
 // Triggered by /hirain/perception/lidar_tracking_obstacles (PerceptionObstacles),
-// fuses GlobalPose + FlowDrive PlannerModelResult (+ TrailerHitchObserver),
-// runs GPU-accelerated articulated truck OT-MPC (~3 ms), and publishes
-// rina::planner::PlannerModelResult to the vehicle Selector / Control node.
+// fuses GlobalPose + multi-upstream E2E priors (one-stage Diffusion on
+// /hirain/planner/trajectories AND two-stage FlowDrive GuardModel on
+// /hirain/flowdrive/planner/trajectories, with automatic staleness fallback to
+// rule-only mode), runs GPU-accelerated 8-disc articulated truck OT-MPC (~2 ms),
+// and publishes rina::planner::PlannerModelResult to the backend Selector.
 class OTMPCComponent final
     : public rina::gaea::Component<rina::perception::PerceptionObstacles> {
  public:
@@ -26,18 +28,21 @@ class OTMPCComponent final
 
  private:
   void OnGlobalPose(const std::shared_ptr<rina::localization::GlobalPose>& pose_msg);
-  void OnE2ETrajectories(const std::shared_ptr<rina::planner::PlannerModelResult>& e2e_msg);
+  void OnPrimaryE2E(const std::shared_ptr<rina::planner::PlannerModelResult>& msg);
+  void OnGuardE2E(const std::shared_ptr<rina::planner::PlannerModelResult>& msg);
 
   std::unique_ptr<TruckOTMPCSolver> solver_;
   TrailerHitchObserver hitch_observer_;
 
   std::shared_ptr<rina::gaea::Reader<rina::localization::GlobalPose>> pose_reader_;
-  std::shared_ptr<rina::gaea::Reader<rina::planner::PlannerModelResult>> e2e_reader_;
+  std::shared_ptr<rina::gaea::Reader<rina::planner::PlannerModelResult>> primary_e2e_reader_;
+  std::shared_ptr<rina::gaea::Reader<rina::planner::PlannerModelResult>> guard_e2e_reader_;
   std::shared_ptr<rina::gaea::Writer<rina::planner::PlannerModelResult>> traj_writer_;
 
   std::mutex state_mutex_;
   std::shared_ptr<rina::localization::GlobalPose> latest_pose_;
-  std::shared_ptr<rina::planner::PlannerModelResult> latest_e2e_;
+  std::shared_ptr<rina::planner::PlannerModelResult> latest_primary_e2e_;
+  std::shared_ptr<rina::planner::PlannerModelResult> latest_guard_e2e_;
   double last_diag_ts_ = -1.0;
 };
 

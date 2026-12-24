@@ -14,9 +14,14 @@ DEFINE_string(otmpc_output_channel,
 DEFINE_string(otmpc_global_pose_channel,
               "/hirain/localization/global_pose",
               "GlobalPose input topic");
-DEFINE_string(otmpc_e2e_channel,
+DEFINE_string(otmpc_primary_e2e_channel,
+              "/hirain/planner/trajectories",
+              "Primary one-stage Diffusion E2E trajectories topic (empty to disable)");
+DEFINE_string(otmpc_guard_e2e_channel,
               "/hirain/flowdrive/planner/trajectories",
-              "Upstream FlowDrive GuardModel trajectories topic");
+              "Secondary two-stage FlowDrive GuardModel trajectories topic (empty to disable)");
+DEFINE_double(otmpc_e2e_max_age_s, 0.5,
+              "Max allowed timestamp staleness [s] before ignoring an upstream E2E model");
 DEFINE_string(otmpc_vehicle_param_yaml,
               "",
               "Optional path to robotruck vehicle_param.yaml");
@@ -79,19 +84,34 @@ bool OTMPCComponent::Init() {
         this->OnGlobalPose(msg);
       });
 
-  rina::gaea::ReaderConfig e2e_cfg;
-  e2e_cfg.channel_name = FLAGS_otmpc_e2e_channel;
-  e2e_cfg.pending_queue_size = qsize;
-  e2e_reader_ = node_->CreateReader<rina::planner::PlannerModelResult>(
-      e2e_cfg, [this](const std::shared_ptr<rina::planner::PlannerModelResult>& msg) {
-        this->OnE2ETrajectories(msg);
-      });
+  if (!FLAGS_otmpc_primary_e2e_channel.empty()) {
+    rina::gaea::ReaderConfig p_cfg;
+    p_cfg.channel_name = FLAGS_otmpc_primary_e2e_channel;
+    p_cfg.pending_queue_size = qsize;
+    primary_e2e_reader_ = node_->CreateReader<rina::planner::PlannerModelResult>(
+        p_cfg, [this](const std::shared_ptr<rina::planner::PlannerModelResult>& msg) {
+          this->OnPrimaryE2E(msg);
+        });
+  }
+
+  if (!FLAGS_otmpc_guard_e2e_channel.empty()) {
+    rina::gaea::ReaderConfig g_cfg;
+    g_cfg.channel_name = FLAGS_otmpc_guard_e2e_channel;
+    g_cfg.pending_queue_size = qsize;
+    guard_e2e_reader_ = node_->CreateReader<rina::planner::PlannerModelResult>(
+        g_cfg, [this](const std::shared_ptr<rina::planner::PlannerModelResult>& msg) {
+          this->OnGuardE2E(msg);
+        });
+  }
 
   traj_writer_ = node_->CreateWriter<rina::planner::PlannerModelResult>(
       FLAGS_otmpc_output_channel);
 
-  AINFO << "[OTMPCComponent] Initialized. Publishing to " << FLAGS_otmpc_output_channel
-        << " (M=" << scd.n_proposals << ", K=" << scd.n_iterations << ")";
+  AINFO << "[OTMPCComponent] Initialized unified safety layer -> "
+        << FLAGS_otmpc_output_channel
+        << " (primary=" << FLAGS_otmpc_primary_e2e_channel
+        << ", guard=" << FLAGS_otmpc_guard_e2e_channel
+        << ", M=" << scd.n_proposals << ", K=" << scd.n_iterations << ")";
   return true;
 }
 
@@ -101,10 +121,16 @@ void OTMPCComponent::OnGlobalPose(
   latest_pose_ = pose_msg;
 }
 
-void OTMPCComponent::OnE2ETrajectories(
-    const std::shared_ptr<rina::planner::PlannerModelResult>& e2e_msg) {
+void OTMPCComponent::OnPrimaryE2E(
+    const std::shared_ptr<rina::planner::PlannerModelResult>& msg) {
   std::lock_guard<std::mutex> lock(state_mutex_);
-  latest_e2e_ = e2e_msg;
+  latest_primary_e2e_ = msg;
+}
+
+void OTMPCComponent::OnGuardE2E(
+    const std::shared_ptr<rina::planner::PlannerModelResult>& msg) {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  latest_guard_e2e_ = msg;
 }
 
 bool OTMPCComponent::Proc(
@@ -112,11 +138,13 @@ bool OTMPCComponent::Proc(
   if (!od_msg || !solver_) return false;
 
   std::shared_ptr<rina::localization::GlobalPose> pose_snap;
-  std::shared_ptr<rina::planner::PlannerModelResult> e2e_snap;
+  std::shared_ptr<rina::planner::PlannerModelResult> primary_snap;
+  std::shared_ptr<rina::planner::PlannerModelResult> guard_snap;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     pose_snap = latest_pose_;
-    e2e_snap = latest_e2e_;
+    primary_snap = latest_primary_e2e_;
+    guard_snap = latest_guard_e2e_;
   }
 
   const double ts = od_msg->header().has_measurement_time()
@@ -142,11 +170,18 @@ bool OTMPCComponent::Proc(
   input.ego = {0.0f, 0.0f, 0.0f, v0, ax0, 0.0f, -hitch_rad};
   input.cruise_speed = v0;
 
-  // Ingest upstream FlowDrive GuardModel multimodal trajectories (base_link)
-  if (e2e_snap && e2e_snap->trajectories_size() > 0) {
-    const int n_modes = std::min(e2e_snap->trajectories_size(), 6);
+  // Ingest fresh multimodal priors from BOTH one-stage Diffusion and two-stage GuardModel
+  auto ingest_e2e = [&](const std::shared_ptr<rina::planner::PlannerModelResult>& snap,
+                        int max_modes) -> int {
+    if (!snap || snap->trajectories_size() == 0) return 0;
+    const double msg_ts = snap->header().timestamp_sec();
+    if (msg_ts > 0.0 && ts > 0.0 && std::abs(ts - msg_ts) > FLAGS_otmpc_e2e_max_age_s) {
+      return 0;  // Stale upstream model -> skip
+    }
+    int added = 0;
+    const int n_modes = std::min(snap->trajectories_size(), max_modes);
     for (int m = 0; m < n_modes; ++m) {
-      const auto& src = e2e_snap->trajectories(m);
+      const auto& src = snap->trajectories(m);
       if (src.points_size() < 2) continue;
       E2EPriorTrajectory prior;
       prior.points.reserve(src.points_size());
@@ -168,8 +203,12 @@ bool OTMPCComponent::Proc(
         }
       }
       input.e2e_priors.push_back(std::move(prior));
+      ++added;
     }
-  }
+    return added;
+  };
+  const int n_diff_priors = ingest_e2e(primary_snap, 6);
+  const int n_guard_priors = ingest_e2e(guard_snap, 4);
 
   // Ingest tracked obstacles (base_link OBBs, sorted by distance, capped at kMaxObstacles)
   input.obstacles.reserve(od_msg->perception_obstacles_size());
@@ -204,8 +243,8 @@ bool OTMPCComponent::Proc(
     AINFO << "[OTMPCComponent] elapsed_ms=" << out.elapsed_ms
           << " mrm=" << out.mrm_triggered
           << " cost=" << out.best_cost
+          << " priors(diff=" << n_diff_priors << ",guard=" << n_guard_priors << ")"
           << " obs=" << input.obstacles.size()
-          << " self_filt=" << out.filtered_self_obstacles
           << " hitch_deg=" << (hitch_rad * 180.0f / 3.14159265f);
   }
 
