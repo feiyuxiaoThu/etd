@@ -215,6 +215,14 @@ struct PlanResult {
   bool mrm_triggered = false;
   int filtered_self_obstacles = 0;
   float elapsed_ms = 0.0f;
+
+  // Per-frame safety & comfort diagnostics (computed over chosen trajectory)
+  float min_tractor_gap_m = 1e4f;
+  float min_trailer_gap_m = 1e4f;
+  float max_hitch_deg = 0.0f;
+  float max_lat_accel_mps2 = 0.0f;
+  float max_delta_kappa = 0.0f;
+  float path_length_m = 0.0f;
 };
 
 }  // namespace otmpc

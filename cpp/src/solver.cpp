@@ -430,6 +430,75 @@ PlanResult TruckOTMPCSolver::Plan(const FrameInput& frame) {
   res.trajectory = RolloutTrajectoryCPU(
       frame.ego, impl_->h_controls.data(), cfg_.horizon, params_);
 
+  // Lightweight CPU diagnostics on the selected 1 trajectory (<0.05 ms)
+  const auto trc_x = params_.tractor_disc_x();
+  const auto trl_s = params_.trailer_disc_s();
+  const float trc_r = params_.tractor_disc_radius();
+  const float trl_r = params_.trailer_disc_radius();
+  const int n_discs = params_.has_trailer ? 8 : 3;
+  const bool use_pred_tbl =
+      static_cast<int>(frame.obs_has_pred.size()) >= n_obs &&
+      static_cast<int>(frame.obs_pred_trajs.size()) >= n_obs * cfg_.horizon;
+
+  float prev_x = frame.ego.px;
+  float prev_y = frame.ego.py;
+  float prev_k = std::tan(frame.ego.steer) / params_.tractor_wheelbase;
+  float cum_len = 0.0f;
+  for (int t = 0; t < static_cast<int>(res.trajectory.size()); ++t) {
+    const auto& pt = res.trajectory[t];
+    cum_len += std::hypot(pt.x - prev_x, pt.y - prev_y);
+    prev_x = pt.x;
+    prev_y = pt.y;
+    res.max_delta_kappa = std::max(res.max_delta_kappa, std::abs(pt.kappa - prev_k));
+    prev_k = pt.kappa;
+    res.max_lat_accel_mps2 = std::max(res.max_lat_accel_mps2, pt.v * pt.v * std::abs(pt.kappa));
+    if (params_.has_trailer) {
+      const float hdeg = std::abs(wrap_angle(pt.yaw - pt.trailer_yaw)) * 57.2957795f;
+      res.max_hitch_deg = std::max(res.max_hitch_deg, hdeg);
+    }
+
+    if (n_obs == 0) continue;
+    const float c1 = std::cos(pt.yaw), s1 = std::sin(pt.yaw);
+    const float c2 = std::cos(pt.trailer_yaw), s2 = std::sin(pt.trailer_yaw);
+    const float hx = pt.x - params_.hitch_offset * c1;
+    const float hy = pt.y - params_.hitch_offset * s1;
+    for (int d_i = 0; d_i < n_discs; ++d_i) {
+      const float dx_c = (d_i < 3) ? (pt.x + trc_x[d_i] * c1) : (hx - trl_s[d_i - 3] * c2);
+      const float dy_c = (d_i < 3) ? (pt.y + trc_x[d_i] * s1) : (hy - trl_s[d_i - 3] * s2);
+      const float dr = (d_i < 3) ? trc_r : trl_r;
+      for (int k = 0; k < n_obs; ++k) {
+        if (obs[k].x > 500.0f) continue;
+        float ox, oy, oth;
+        if (use_pred_tbl && frame.obs_has_pred[k]) {
+          const auto& pp = frame.obs_pred_trajs[k * cfg_.horizon + t];
+          ox = pp.x;
+          oy = pp.y;
+          oth = pp.yaw;
+        } else {
+          ox = obs[k].x + pt.t * obs[k].vx;
+          oy = obs[k].y + pt.t * obs[k].vy;
+          oth = obs[k].yaw;
+        }
+        const float co = std::cos(oth), so = std::sin(oth);
+        const float rx = dx_c - ox, ry = dy_c - oy;
+        const float lx = rx * co + ry * so;
+        const float ly = -rx * so + ry * co;
+        const float qx = std::abs(lx) - 0.5f * obs[k].length;
+        const float qy = std::abs(ly) - 0.5f * obs[k].width;
+        const float gap =
+            (std::hypot(std::max(qx, 0.0f), std::max(qy, 0.0f)) +
+             std::min(std::max(qx, qy), 0.0f)) -
+            dr;
+        if (d_i < 3) {
+          res.min_tractor_gap_m = std::min(res.min_tractor_gap_m, gap);
+        } else {
+          res.min_trailer_gap_m = std::min(res.min_trailer_gap_m, gap);
+        }
+      }
+    }
+  }
+  res.path_length_m = cum_len;
+
   const auto t1 = std::chrono::steady_clock::now();
   res.elapsed_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
   return res;

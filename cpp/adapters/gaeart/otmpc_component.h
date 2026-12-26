@@ -1,5 +1,6 @@
 #pragma once
 
+#include <fstream>
 #include <memory>
 #include <mutex>
 
@@ -50,6 +51,8 @@ class OTMPCComponent final
   std::shared_ptr<rina::planner::PlannerModelResult> latest_guard_e2e_;
   std::shared_ptr<rina::mlp::PlanningModelResult> latest_agent_pred_;
   double last_diag_ts_ = -1.0;
+  std::ofstream diag_csv_;
+  uint64_t frame_seq_ = 0;
 };
 
 GAEA_REGISTER_COMPONENT(OTMPCComponent)

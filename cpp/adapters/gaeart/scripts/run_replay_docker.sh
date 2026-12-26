@@ -8,6 +8,7 @@ RUNTIME_IMAGE="${RUNTIME_IMAGE:-perception-835:closed-loop-pnc-87909}"
 RINA_HOST_DIR="${RINA_HOST_DIR:-/home/xfyai/workspace/e2e/flowdrive_guard_sm86/cpp_node}"
 RECORD_PATH="${1:-/data/datasets/AD_Datasets/HR/truck_20261214/20261214113000/ad.record}"
 DURATION_SEC="${2:-20}"
+DISABLE_PRED="${3:-0}"
 OUT_DIR="$CPP_DIR/replay_out"
 
 if [[ ! -f "$CPP_DIR/build_docker/libotmpc_gaeart_component.so" ]]; then
@@ -33,6 +34,7 @@ docker run --rm --gpus all --ipc=private --shm-size=2g --entrypoint /bin/bash \
     set -eo pipefail
     source /rina/gaea.bash || true
     export LD_LIBRARY_PATH=/workspace/etd/cpp/build_docker:/rina/lib:/opt/gaea/deps/lib:/usr/local/cuda-12.1/lib64:\${LD_LIBRARY_PATH:-}
+    export OTMPC_DISABLE_AGENT_PRED="$DISABLE_PRED"
     mainboard -d /workspace/etd/cpp/adapters/gaeart/dag/otmpc_truck_planner.dag > /replay_out/mainboard.log 2>&1 &
     MB_PID=\$!
     sleep 3
