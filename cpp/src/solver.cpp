@@ -78,6 +78,8 @@ struct TruckOTMPCSolver::Impl {
   float* d_costs = nullptr;
   uint8_t* d_safe = nullptr;
   ObstacleOBB* d_obs = nullptr;
+  uint8_t* d_obs_has_pred = nullptr;
+  PredictedPoint2D* d_obs_pred = nullptr;
   LineSegment2D* d_segs = nullptr;
   float* d_sdf = nullptr;
   size_t sdf_capacity = 0;
@@ -114,6 +116,9 @@ struct TruckOTMPCSolver::Impl {
     CheckCuda(cudaMalloc(&d_costs, max_eval * sizeof(float)), "malloc d_costs");
     CheckCuda(cudaMalloc(&d_safe, max_eval * sizeof(uint8_t)), "malloc d_safe");
     CheckCuda(cudaMalloc(&d_obs, kMaxObstacles * sizeof(ObstacleOBB)), "malloc d_obs");
+    CheckCuda(cudaMalloc(&d_obs_has_pred, kMaxObstacles * sizeof(uint8_t)), "malloc d_obs_has_pred");
+    CheckCuda(cudaMalloc(&d_obs_pred, kMaxObstacles * cfg.horizon * sizeof(PredictedPoint2D)),
+              "malloc d_obs_pred");
     CheckCuda(cudaMalloc(&d_segs, kMaxSegments * sizeof(LineSegment2D)), "malloc d_segs");
 
     sdf_capacity = static_cast<size_t>(kDefaultSdfNx * kDefaultSdfNy);
@@ -134,6 +139,8 @@ struct TruckOTMPCSolver::Impl {
     if (d_costs) cudaFree(d_costs);
     if (d_safe) cudaFree(d_safe);
     if (d_obs) cudaFree(d_obs);
+    if (d_obs_has_pred) cudaFree(d_obs_has_pred);
+    if (d_obs_pred) cudaFree(d_obs_pred);
     if (d_segs) cudaFree(d_segs);
     if (d_sdf) cudaFree(d_sdf);
     if (stream) cudaStreamDestroy(stream);
@@ -226,7 +233,8 @@ void TruckOTMPCSolver::EvaluateKnotsGPU(const FrameInput& frame,
 
   cuda::LaunchRolloutEval(
       d_k, num_knots_batch, cfg_.n_knots, impl_->d_basis, cfg_.horizon,
-      frame.ego, impl_->d_obs, n_obs, impl_->d_sdf, has_sdf, nx, ny,
+      frame.ego, impl_->d_obs, n_obs, nullptr, nullptr,
+      impl_->d_sdf, has_sdf, nx, ny,
       sdf_x_min, sdf_y_min, sdf_res, frame.cruise_speed,
       frame.lane_y_min, frame.lane_y_max, impl_->d_priors, n_pr,
       impl_->dev_params, impl_->dev_weights, d_c, d_s, impl_->stream);
@@ -283,11 +291,34 @@ PlanResult TruckOTMPCSolver::Plan(const FrameInput& frame) {
             "copy particles");
 
   const int n_obs = std::min(static_cast<int>(obs.size()), kMaxObstacles);
+  const uint8_t* d_has_pred_ptr = nullptr;
+  const PredictedPoint2D* d_pred_ptr = nullptr;
   if (n_obs > 0) {
     CheckCuda(cudaMemcpyAsync(impl_->d_obs, obs.data(),
                               n_obs * sizeof(ObstacleOBB),
                               cudaMemcpyHostToDevice, impl_->stream),
               "copy obs");
+    const bool has_pred_table =
+        static_cast<int>(frame.obs_has_pred.size()) >= n_obs &&
+        static_cast<int>(frame.obs_pred_trajs.size()) >= n_obs * cfg_.horizon;
+    if (has_pred_table) {
+      // Disable predictions for any obstacle that was filtered out as ego-self
+      std::vector<uint8_t> mask(frame.obs_has_pred.begin(),
+                                frame.obs_has_pred.begin() + n_obs);
+      for (int k = 0; k < n_obs; ++k) {
+        if (obs[k].x > 500.0f) mask[k] = 0;
+      }
+      CheckCuda(cudaMemcpyAsync(impl_->d_obs_has_pred, mask.data(),
+                                n_obs * sizeof(uint8_t),
+                                cudaMemcpyHostToDevice, impl_->stream),
+                "copy obs_has_pred");
+      CheckCuda(cudaMemcpyAsync(impl_->d_obs_pred, frame.obs_pred_trajs.data(),
+                                n_obs * cfg_.horizon * sizeof(PredictedPoint2D),
+                                cudaMemcpyHostToDevice, impl_->stream),
+                "copy obs_pred");
+      d_has_pred_ptr = impl_->d_obs_has_pred;
+      d_pred_ptr = impl_->d_obs_pred;
+    }
   }
 
   int has_sdf = 0;
@@ -335,7 +366,8 @@ PlanResult TruckOTMPCSolver::Plan(const FrameInput& frame) {
 
     cuda::LaunchRolloutEval(
         impl_->d_proposals, cfg_.n_proposals, cfg_.n_knots, impl_->d_basis,
-        cfg_.horizon, frame.ego, impl_->d_obs, n_obs, impl_->d_sdf, has_sdf,
+        cfg_.horizon, frame.ego, impl_->d_obs, n_obs,
+        d_has_pred_ptr, d_pred_ptr, impl_->d_sdf, has_sdf,
         nx, ny, sdf_x_min, sdf_y_min, sdf_res, frame.cruise_speed,
         frame.lane_y_min, frame.lane_y_max, impl_->d_priors, num_priors,
         impl_->dev_params, impl_->dev_weights, impl_->d_costs, impl_->d_safe,
@@ -350,7 +382,8 @@ PlanResult TruckOTMPCSolver::Plan(const FrameInput& frame) {
   // 4. Final safety gate on N particles (1 tiny kernel + 1 single stream sync)
   cuda::LaunchRolloutEval(
       impl_->d_particles, cfg_.n_particles, cfg_.n_knots, impl_->d_basis,
-      cfg_.horizon, frame.ego, impl_->d_obs, n_obs, impl_->d_sdf, has_sdf,
+      cfg_.horizon, frame.ego, impl_->d_obs, n_obs,
+      d_has_pred_ptr, d_pred_ptr, impl_->d_sdf, has_sdf,
       nx, ny, sdf_x_min, sdf_y_min, sdf_res, frame.cruise_speed,
       frame.lane_y_min, frame.lane_y_max, impl_->d_priors, num_priors,
       impl_->dev_params, impl_->dev_weights, impl_->d_costs, impl_->d_safe,

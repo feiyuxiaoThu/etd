@@ -8,6 +8,7 @@
 #include "otmpc/hitch_observer.hpp"
 #include "otmpc/solver.hpp"
 #include "rina_messages/msgs/localization/global_pose.pb.h"
+#include "rina_messages/msgs/mlp/e2e_planning_debug.pb.h"
 #include "rina_messages/msgs/perception/perception_obstacle.pb.h"
 #include "rina_messages/msgs/planner/planner.pb.h"
 #include "rina_messages/msgs/planning/planning.pb.h"
@@ -31,6 +32,7 @@ class OTMPCComponent final
   void OnGlobalPose(const std::shared_ptr<rina::localization::GlobalPose>& pose_msg);
   void OnPrimaryE2E(const std::shared_ptr<rina::planner::PlannerModelResult>& msg);
   void OnGuardE2E(const std::shared_ptr<rina::planner::PlannerModelResult>& msg);
+  void OnAgentPrediction(const std::shared_ptr<rina::mlp::PlanningModelResult>& msg);
 
   std::unique_ptr<TruckOTMPCSolver> solver_;
   TrailerHitchObserver hitch_observer_;
@@ -38,6 +40,7 @@ class OTMPCComponent final
   std::shared_ptr<rina::gaea::Reader<rina::localization::GlobalPose>> pose_reader_;
   std::shared_ptr<rina::gaea::Reader<rina::planner::PlannerModelResult>> primary_e2e_reader_;
   std::shared_ptr<rina::gaea::Reader<rina::planner::PlannerModelResult>> guard_e2e_reader_;
+  std::shared_ptr<rina::gaea::Reader<rina::mlp::PlanningModelResult>> agent_pred_reader_;
   std::shared_ptr<rina::gaea::Writer<rina::planning::ADCTrajectory>> adc_traj_writer_;
   std::shared_ptr<rina::gaea::Writer<rina::planner::PlannerModelResult>> traj_writer_;
 
@@ -45,6 +48,7 @@ class OTMPCComponent final
   std::shared_ptr<rina::localization::GlobalPose> latest_pose_;
   std::shared_ptr<rina::planner::PlannerModelResult> latest_primary_e2e_;
   std::shared_ptr<rina::planner::PlannerModelResult> latest_guard_e2e_;
+  std::shared_ptr<rina::mlp::PlanningModelResult> latest_agent_pred_;
   double last_diag_ts_ = -1.0;
 };
 

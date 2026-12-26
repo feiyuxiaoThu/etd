@@ -141,6 +141,12 @@ struct ObstacleOBB {
   float width = 0.3f;
 };
 
+struct PredictedPoint2D {
+  float x = 1e4f;
+  float y = 1e4f;
+  float yaw = 0.0f;
+};
+
 struct Waypoint {
   float x = 0.0f;
   float y = 0.0f;
@@ -175,6 +181,10 @@ struct FrameInput {
   float lane_y_min = -5.625f;
   float lane_y_max = 5.625f;
   std::vector<ObstacleOBB> obstacles;
+  // Optional per-obstacle predicted trajectories in base_link:
+  // obs_has_pred[k] == 1 -> use obs_pred_trajs[k * horizon + t], else CV fallback.
+  std::vector<uint8_t> obs_has_pred;
+  std::vector<PredictedPoint2D> obs_pred_trajs;
   std::vector<E2EPriorTrajectory> e2e_priors;
 
   // Road geometry: either provide an external precomputed MapSDF (e.g. nuPlan HD Map)

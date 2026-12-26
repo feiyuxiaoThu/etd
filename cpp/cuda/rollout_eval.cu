@@ -18,6 +18,8 @@ __global__ void RolloutEvalKernel(
     const float* __restrict__ basis, int horizon,
     EgoState7D start,
     const ObstacleOBB* __restrict__ obs, int num_obs,
+    const uint8_t* __restrict__ obs_has_pred,
+    const PredictedPoint2D* __restrict__ obs_pred,
     const float* __restrict__ sdf, int has_sdf, int nx, int ny,
     float sdf_x_min, float sdf_y_min, float sdf_res,
     float cruise_speed, float lane_y_min, float lane_y_max,
@@ -205,13 +207,22 @@ __global__ void RolloutEvalKernel(
       min_road_margin = fminf(min_road_margin, r_margin);
       total_cost += ((r_viol > 0.0f ? 1.0f : 0.0f) + r_viol * r_viol) * w.w_road;
 
-      // Exact 2D OBB SDF against dynamic obstacles
+      // Exact 2D OBB SDF against dynamic obstacles (neural prediction table or CV fallback)
       for (int k = 0; k < num_obs; ++k) {
         const ObstacleOBB o = obs[k];
-        const float ox = o.x + t_sec * o.vx;
-        const float oy = o.y + t_sec * o.vy;
-        const float co = cosf(o.yaw);
-        const float so = sinf(o.yaw);
+        float ox, oy, oth;
+        if (obs_has_pred != nullptr && obs_has_pred[k]) {
+          const PredictedPoint2D pt = obs_pred[k * horizon + t];
+          ox = pt.x;
+          oy = pt.y;
+          oth = pt.yaw;
+        } else {
+          ox = o.x + t_sec * o.vx;
+          oy = o.y + t_sec * o.vy;
+          oth = o.yaw;
+        }
+        const float co = cosf(oth);
+        const float so = sinf(oth);
         const float rx = dx_c - ox;
         const float ry = dy_c - oy;
         const float lx = rx * co + ry * so;
@@ -244,6 +255,8 @@ void LaunchRolloutEval(const float* d_knots, int m, int n_knots,
                        const float* d_basis, int horizon,
                        const EgoState7D& start,
                        const ObstacleOBB* d_obs, int num_obs,
+                       const uint8_t* d_obs_has_pred,
+                       const PredictedPoint2D* d_obs_pred,
                        const float* d_sdf, int has_sdf, int nx, int ny,
                        float sdf_x_min, float sdf_y_min, float sdf_res,
                        float cruise_speed, float lane_y_min, float lane_y_max,
@@ -256,6 +269,7 @@ void LaunchRolloutEval(const float* d_knots, int m, int n_knots,
   const int grid = (m + block - 1) / block;
   RolloutEvalKernel<<<grid, block, 0, stream>>>(
       d_knots, m, n_knots, d_basis, horizon, start, d_obs, num_obs,
+      d_obs_has_pred, d_obs_pred,
       d_sdf, has_sdf, nx, ny, sdf_x_min, sdf_y_min, sdf_res,
       cruise_speed, lane_y_min, lane_y_max, d_priors, num_priors,
       params, weights, d_costs, d_safe);

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <unordered_map>
 
 #include "otmpc/yaml_loader.hpp"
 
@@ -23,6 +24,9 @@ DEFINE_string(otmpc_primary_e2e_channel,
 DEFINE_string(otmpc_guard_e2e_channel,
               "/hirain/flowdrive/planner/trajectories",
               "Secondary two-stage FlowDrive GuardModel trajectories topic (empty to disable)");
+DEFINE_string(otmpc_agent_pred_channel,
+              "/hirain/planning/agent_prediction_debug",
+              "Optional upstream agent future trajectory prediction topic (empty to disable)");
 DEFINE_double(otmpc_e2e_max_age_s, 0.5,
               "Max allowed timestamp staleness [s] before ignoring an upstream E2E model");
 DEFINE_string(otmpc_vehicle_param_yaml,
@@ -107,6 +111,16 @@ bool OTMPCComponent::Init() {
         });
   }
 
+  if (!FLAGS_otmpc_agent_pred_channel.empty()) {
+    rina::gaea::ReaderConfig ap_cfg;
+    ap_cfg.channel_name = FLAGS_otmpc_agent_pred_channel;
+    ap_cfg.pending_queue_size = qsize;
+    agent_pred_reader_ = node_->CreateReader<rina::mlp::PlanningModelResult>(
+        ap_cfg, [this](const std::shared_ptr<rina::mlp::PlanningModelResult>& msg) {
+          this->OnAgentPrediction(msg);
+        });
+  }
+
   if (!FLAGS_otmpc_adc_output_channel.empty()) {
     adc_traj_writer_ = node_->CreateWriter<rina::planning::ADCTrajectory>(
         FLAGS_otmpc_adc_output_channel);
@@ -142,6 +156,12 @@ void OTMPCComponent::OnGuardE2E(
   latest_guard_e2e_ = msg;
 }
 
+void OTMPCComponent::OnAgentPrediction(
+    const std::shared_ptr<rina::mlp::PlanningModelResult>& msg) {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  latest_agent_pred_ = msg;
+}
+
 bool OTMPCComponent::Proc(
     const std::shared_ptr<rina::perception::PerceptionObstacles>& od_msg) {
   if (!od_msg || !solver_) return false;
@@ -149,11 +169,13 @@ bool OTMPCComponent::Proc(
   std::shared_ptr<rina::localization::GlobalPose> pose_snap;
   std::shared_ptr<rina::planner::PlannerModelResult> primary_snap;
   std::shared_ptr<rina::planner::PlannerModelResult> guard_snap;
+  std::shared_ptr<rina::mlp::PlanningModelResult> agent_pred_snap;
   {
     std::lock_guard<std::mutex> lock(state_mutex_);
     pose_snap = latest_pose_;
     primary_snap = latest_primary_e2e_;
     guard_snap = latest_guard_e2e_;
+    agent_pred_snap = latest_agent_pred_;
   }
 
   const double ts = od_msg->header().has_measurement_time()
@@ -225,8 +247,29 @@ bool OTMPCComponent::Proc(
   const int n_diff_priors = ingest_e2e(primary_snap, 6);
   const int n_guard_priors = ingest_e2e(guard_snap, 4);
 
+  // Build track_id -> ENU future_tracklet lookup map when agent predictions are fresh
+  std::unordered_map<int32_t, const rina::mlp::AgentTracklet*> pred_by_id;
+  if (pose_snap && agent_pred_snap && agent_pred_snap->agents_prediction_size() > 0) {
+    const double ap_ts = agent_pred_snap->header().has_measurement_time()
+                             ? agent_pred_snap->header().measurement_time()
+                             : agent_pred_snap->header().timestamp_sec();
+    if (ap_ts <= 0.0 || ts <= 0.0 || std::abs(ts - ap_ts) <= FLAGS_otmpc_e2e_max_age_s) {
+      for (int i = 0; i < agent_pred_snap->agents_prediction_size(); ++i) {
+        const auto& ag = agent_pred_snap->agents_prediction(i);
+        if (ag.has_track_id() && ag.future_tracklet_size() >= 2) {
+          pred_by_id[ag.track_id()] = &ag;
+        }
+      }
+    }
+  }
+
   // Ingest tracked obstacles (base_link OBBs, sorted by distance, capped at kMaxObstacles)
-  input.obstacles.reserve(od_msg->perception_obstacles_size());
+  struct IndexedObs {
+    int32_t id;
+    ObstacleOBB obb;
+  };
+  std::vector<IndexedObs> raw_obs;
+  raw_obs.reserve(od_msg->perception_obstacles_size());
   for (const auto& po : od_msg->perception_obstacles()) {
     const float ox = static_cast<float>(po.position().x());
     const float oy = static_cast<float>(po.position().y());
@@ -239,16 +282,58 @@ bool OTMPCComponent::Proc(
     o.yaw = static_cast<float>(po.theta());
     o.length = std::max(static_cast<float>(po.length()), 0.3f);
     o.width = std::max(static_cast<float>(po.width()), 0.3f);
-    input.obstacles.push_back(o);
+    raw_obs.push_back({po.id(), o});
   }
-  if (static_cast<int>(input.obstacles.size()) > kMaxObstacles) {
+  if (static_cast<int>(raw_obs.size()) > kMaxObstacles) {
     std::partial_sort(
-        input.obstacles.begin(), input.obstacles.begin() + kMaxObstacles,
-        input.obstacles.end(),
-        [](const ObstacleOBB& a, const ObstacleOBB& b) {
-          return (a.x * a.x + a.y * a.y) < (b.x * b.x + b.y * b.y);
+        raw_obs.begin(), raw_obs.begin() + kMaxObstacles, raw_obs.end(),
+        [](const IndexedObs& a, const IndexedObs& b) {
+          return (a.obb.x * a.obb.x + a.obb.y * a.obb.y) <
+                 (b.obb.x * b.obb.x + b.obb.y * b.obb.y);
         });
-    input.obstacles.resize(kMaxObstacles);
+    raw_obs.resize(kMaxObstacles);
+  }
+
+  const int n_obs = static_cast<int>(raw_obs.size());
+  const int horizon = solver_->config().horizon;
+  input.obstacles.resize(n_obs);
+  int pred_matched = 0;
+  if (!pred_by_id.empty() && n_obs > 0) {
+    input.obs_has_pred.assign(n_obs, 0);
+    input.obs_pred_trajs.resize(n_obs * horizon);
+  }
+  const double c_inv = std::cos(static_cast<double>(yaw_enu));
+  const double s_inv = std::sin(static_cast<double>(yaw_enu));
+
+  for (int k = 0; k < n_obs; ++k) {
+    input.obstacles[k] = raw_obs[k].obb;
+    auto it = pred_by_id.find(raw_obs[k].id);
+    if (it != pred_by_id.end()) {
+      const auto* ag = it->second;
+      const int n_ft = ag->future_tracklet_size();
+      input.obs_has_pred[k] = 1;
+      ++pred_matched;
+      float prev_lx = raw_obs[k].obb.x;
+      float prev_ly = raw_obs[k].obb.y;
+      float prev_yaw = raw_obs[k].obb.yaw;
+      for (int t = 0; t < horizon; ++t) {
+        // future_tracklet[0] is t=0, [1..40] are t=0.1..4.0s (clamp to last point)
+        const int src_i = std::min(t + 1, n_ft - 1);
+        const double dx_e = ag->future_tracklet(src_i).x() - ego_x_enu;
+        const double dy_e = ag->future_tracklet(src_i).y() - ego_y_enu;
+        const float lx = static_cast<float>(c_inv * dx_e + s_inv * dy_e);
+        const float ly = static_cast<float>(-s_inv * dx_e + c_inv * dy_e);
+        const float step_dx = lx - prev_lx;
+        const float step_dy = ly - prev_ly;
+        const float lyaw = (std::hypot(step_dx, step_dy) > 0.05f)
+                               ? std::atan2(step_dy, step_dx)
+                               : prev_yaw;
+        input.obs_pred_trajs[k * horizon + t] = {lx, ly, lyaw};
+        prev_lx = lx;
+        prev_ly = ly;
+        prev_yaw = lyaw;
+      }
+    }
   }
 
   const PlanResult out = solver_->Plan(input);
@@ -260,6 +345,7 @@ bool OTMPCComponent::Proc(
           << " cost=" << out.best_cost
           << " priors(diff=" << n_diff_priors << ",guard=" << n_guard_priors << ")"
           << " obs=" << input.obstacles.size()
+          << " pred=" << pred_matched << "/" << input.obstacles.size()
           << " hitch_deg=" << (hitch_rad * 180.0f / 3.14159265f);
   }
 

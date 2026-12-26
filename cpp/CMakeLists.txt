@@ -67,6 +67,7 @@ if(OTMPC_BUILD_GAEART_COMPONENT)
   find_library(RINA_PERC_LIB NAMES rina_messages_perception PATHS ${RINA_ROOT}/lib NO_DEFAULT_PATH REQUIRED)
   find_library(RINA_PLANNER_LIB NAMES rina_messages_planner PATHS ${RINA_ROOT}/lib NO_DEFAULT_PATH REQUIRED)
   find_library(RINA_PLANNING_LIB NAMES rina_messages_planning PATHS ${RINA_ROOT}/lib NO_DEFAULT_PATH REQUIRED)
+  find_library(RINA_MLP_LIB NAMES rina_messages_mlp PATHS ${RINA_ROOT}/lib NO_DEFAULT_PATH REQUIRED)
 
   add_library(otmpc_gaeart_component SHARED
     adapters/gaeart/otmpc_component.cpp
@@ -89,6 +90,7 @@ if(OTMPC_BUILD_GAEART_COMPONENT)
       ${RINA_PERC_LIB}
       ${RINA_PLANNER_LIB}
       ${RINA_PLANNING_LIB}
+      ${RINA_MLP_LIB}
       ${PROTOBUF_LIB}
       ${GFLAGS_LIB}
       ${GLOG_LIB}
