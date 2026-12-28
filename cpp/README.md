@@ -1,8 +1,23 @@
 # `libotmpc` — C++17 + CUDA Articulated Truck OT-MPC (SCD)
 
-Standalone, zero-Python-dependency C++17 + CUDA 12 implementation of **OT-MPC (Sinkhorn Coordinate Descent, arXiv:2605.02147 Algorithm 2)** for L4 autonomous articulated heavy trucks (`robotruck`, 49t tractor + 13m semi-trailer) and passenger vehicles (`nuPlan` / `NAVSIM`).
+Standalone, zero-Python-dependency C++17 + CUDA 12 implementation of **OT-MPC (Sinkhorn Coordinate Descent)** for L4 autonomous articulated heavy trucks (`robotruck`, 49t tractor + 13m semi-trailer) and passenger vehicles (`nuPlan` / `NAVSIM`).
 
 Designed as a drop-in, real-time (`2–4 ms`) GPU safety guarantee & post-processing layer replacing iLQR downstream of one-stage Diffusion (`/hirain/planner/trajectories`) and/or two-stage FlowDrive GuardModel (`/hirain/flowdrive/planner/trajectories`), with automatic rule-only fallback when upstream E2E models time out.
+
+## Paper Reference & Attribution (`arXiv:2605.02147v1`)
+
+This module is built inside Vincent Pacelli's upstream `etd` repository and directly implements **Algorithm 2 (Sinkhorn Coordinate Descent, SCD)** from:
+
+> **Sampling-Based Control via Entropy-Regularized Optimal Transport**  
+> Vincent Pacelli, Akash Ratheesh, Evangelos A. Theodorou — [arXiv:2605.02147v1](https://arxiv.org/abs/2605.02147) (May 2026)
+
+| Component | Paper (`arXiv:2605.02147v1`) | Our Implementation & L4 Truck Extensions (`v1.1.1-truck-otmpc`) |
+|---|---|---|
+| **Core Optimizer** | **Algorithm 2 (SCD)**: Eq. 18 local+global mixture proposals, Eq. 13 pure Gibbs target marginal, log-domain Sinkhorn coupling, Eq. 17 barycentric relaxation $z_i \leftarrow (1-\eta)z_i + \eta b_i$ | **1:1 exact implementation** in Python (`src/etd/planning/scd.py`) and single-block shared-memory CUDA (`cpp/cuda/sinkhorn.cu`) |
+| **Control Space** | Low-dimensional smooth control parameterization | Clamped uniform cubic **B-spline** (`H=40, K=8`) guaranteeing $C^2$ curvature smoothness |
+| **Dynamics & Safety** | General control benchmarks | Extended to **49t articulated truck 7D RK4** (7.5m tractor + 13m semi-trailer), **8-disc exact 2D OBB SDF**, **curved 2D corridor SDF**, `65°` jackknife gate, and `NuPlanPassenger` mode |
+| **Global Prior $R_{\text{global}}$** | Generic global prior distribution | Real onboard **one-stage Diffusion / two-stage GuardModel** E2E trajectories + 5 rule-based safety priors + deterministic MRM brake + `agent_prediction_debug` 40-step lookup table |
+| **Runtime** | Python / JAX offline evaluation | Zero-Python **C++17 + CUDA 12 GaeaRT node** (`2–4 ms`, >250 Hz), publishing 81-pt ENU `ADCTrajectory` directly to `safety_manager` |
 
 ## Milestone Status (`v1.1-truck-otmpc`)
 
