@@ -1,0 +1,189 @@
+{
+  "configById": {
+    "3D!otmpc_truck": {
+      "type": "3D",
+      "displayFrame": "map",
+      "fixedFrame": "map",
+      "followTf": "base_link",
+      "followMode": "follow-pose",
+      "cameraState": {
+        "perspective": true,
+        "distance": 38,
+        "phi": 55,
+        "thetaOffset": 150,
+        "target": [0, 0, 0],
+        "targetOffset": [0, 0, 0],
+        "targetOrientation": [0, 0, 0, 1],
+        "fovy": 45,
+        "near": 0.5,
+        "far": 5000
+      },
+      "scene": {
+        "enableStats": false,
+        "transforms": {
+          "visible": true,
+          "showLabel": true,
+          "axisScale": 1.0
+        }
+      },
+      "transforms": {
+        "map": {"visible": true},
+        "frame:map": {"visible": true},
+        "base_link": {"visible": true},
+        "frame:base_link": {"visible": true}
+      },
+      "topics": {
+        "/tf": {"visible": true},
+        "/viz/ego_truck": {"visible": true},
+        "/viz/ego_discs": {"visible": true},
+        "/viz/traj_diffusion": {"visible": true},
+        "/viz/traj_guard": {"visible": true},
+        "/viz/traj_ilqr_main": {"visible": true},
+        "/viz/traj_ilqr_redundency": {"visible": true},
+        "/viz/traj_otmpc": {"visible": true},
+        "/viz/ghost_trailer": {"visible": true},
+        "/viz/obstacles": {"visible": true},
+        "/viz/obs_pred_cv": {"visible": true},
+        "/viz/obs_pred_neural": {"visible": true},
+        "/viz/road_corridor": {"visible": true}
+      },
+      "layers": {
+        "grid": {
+          "visible": true,
+          "frameLocked": true,
+          "label": "Grid",
+          "instanceId": "otmpc-grid",
+          "layerId": "foxglove.Grid",
+          "size": 40,
+          "divisions": 40,
+          "lineWidth": 1,
+          "color": "#3a3a3a",
+          "position": [0, 0, 0],
+          "rotation": [0, 0, 0]
+        }
+      },
+      "publish": {
+        "type": "point",
+        "poseTopic": "/move_base_simple/goal",
+        "pointTopic": "/clicked_point",
+        "poseEstimateTopic": "/initialpose",
+        "poseEstimateXDeviation": 0.5,
+        "poseEstimateYDeviation": 0.5,
+        "poseEstimateThetaDeviation": 0.26179939
+      },
+      "foxglovePanelTitle": "L4 49t OT-MPC 3D"
+    },
+    "Plot!safety_gap": {
+      "type": "Plot",
+      "paths": [
+        {"value": "/diag/otmpc.trl_gap_m", "label": "trl_gap_m", "enabled": true, "timestampMethod": "receiveTime"},
+        {"value": "/diag/otmpc.trc_gap_m", "label": "trc_gap_m", "enabled": true, "timestampMethod": "receiveTime"}
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "sidebarDimension": 240,
+      "followingViewWidth": 20,
+      "referenceLines": [
+        {"value": 0.0, "label": "0.0 m", "color": "#ff5252"},
+        {"value": 0.5, "label": "0.5 m", "color": "#ffb74d"}
+      ],
+      "foxglovePanelTitle": "安全间隙 (trl_gap_m / trc_gap_m)"
+    },
+    "Plot!hitch_angle": {
+      "type": "Plot",
+      "paths": [
+        {"value": "/diag/otmpc.hitch_deg", "label": "hitch_deg", "enabled": true, "timestampMethod": "receiveTime"},
+        {"value": "/diag/otmpc.max_hitch_deg", "label": "max_hitch_deg", "enabled": true, "timestampMethod": "receiveTime"}
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "sidebarDimension": 240,
+      "followingViewWidth": 20,
+      "referenceLines": [
+        {"value": 65.0, "label": "+65 deg", "color": "#ff5252"},
+        {"value": -65.0, "label": "-65 deg", "color": "#ff5252"}
+      ],
+      "foxglovePanelTitle": "挂车铰接角 (hitch_deg / max_hitch_deg)"
+    },
+    "Plot!comfort": {
+      "type": "Plot",
+      "paths": [
+        {"value": "/diag/otmpc.max_alat", "label": "max_alat", "enabled": true, "timestampMethod": "receiveTime"},
+        {"value": "/diag/otmpc.max_dkappa", "label": "max_dkappa", "enabled": true, "timestampMethod": "receiveTime"},
+        {"value": "/diag/otmpc.v0", "label": "v0", "enabled": true, "timestampMethod": "receiveTime"},
+        {"value": "/diag/otmpc.path_len_m", "label": "path_len_m", "enabled": true, "timestampMethod": "receiveTime"}
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "sidebarDimension": 240,
+      "followingViewWidth": 20,
+      "referenceLines": [
+        {"value": 2.0, "label": "max_alat 2.0 m/s^2", "color": "#ff5252"},
+        {"value": 0.025, "label": "max_dkappa 0.025 1/m", "color": "#ffb74d"}
+      ],
+      "foxglovePanelTitle": "舒适度 (safety_manager 红线)"
+    },
+    "Plot!realtime": {
+      "type": "Plot",
+      "paths": [
+        {"value": "/diag/otmpc.elapsed_ms", "label": "elapsed_ms", "enabled": true, "timestampMethod": "receiveTime"},
+        {"value": "/diag/otmpc.mrm", "label": "mrm", "enabled": true, "timestampMethod": "receiveTime"},
+        {"value": "/diag/otmpc.pred_matched", "label": "pred_matched", "enabled": true, "timestampMethod": "receiveTime"},
+        {"value": "/diag/otmpc.pred_vs_cv_max_dev_m", "label": "pred_vs_cv_max_dev_m", "enabled": true, "timestampMethod": "receiveTime"}
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "sidebarDimension": 240,
+      "followingViewWidth": 20,
+      "referenceLines": [],
+      "foxglovePanelTitle": "实时性与预测差异"
+    }
+  },
+  "globalVariables": {},
+  "userNodes": {},
+  "playbackConfig": {
+    "speed": 1.0,
+    "autoPlay": false
+  },
+  "layout": {
+    "direction": "row",
+    "splitPercentage": 55,
+    "first": "3D!otmpc_truck",
+    "second": {
+      "direction": "column",
+      "splitPercentage": 50,
+      "first": {
+        "direction": "column",
+        "splitPercentage": 50,
+        "first": "Plot!safety_gap",
+        "second": "Plot!hitch_angle"
+      },
+      "second": {
+        "direction": "column",
+        "splitPercentage": 50,
+        "first": "Plot!comfort",
+        "second": "Plot!realtime"
+      }
+    }
+  }
+}
