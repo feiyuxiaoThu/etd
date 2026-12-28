@@ -1,0 +1,117 @@
+{
+  "records_dir": "/data/datasets/AD_Datasets/HR/truck_20261214",
+  "cache_path": "/data/datasets/AD_Datasets/HR/truck_20261214_kpi_cache.npz",
+  "cache_size_mb": 6.93,
+  "num_slices": 72,
+  "total_frames_10hz": 41206,
+  "duration_min": 68.7,
+  "speed_mps": {
+    "mean": 1.72,
+    "p50": 0.0,
+    "p90": 5.86,
+    "max": 8.76
+  },
+  "rk4_vs_lidar_trailer": {
+    "detected_unit": "degrees",
+    "best_sign_convention": "-1 (yaw2 - yaw1)",
+    "valid_nonzero_frames": 14413,
+    "flag_nonzero_frames": 14413,
+    "p99_abs_angle_deg": 65.0,
+    "rk4_mae_deg": 14.4291767752582,
+    "rk4_median_deg": 3.908923317612279,
+    "rk4_p90_deg": 48.90846053781938,
+    "rk4_alt_sign_mae_deg": 18.81988141821051
+  },
+  "top10_hard_slices": [
+    {
+      "slice_id": "20261214113000",
+      "frames": 600,
+      "mean_v_mps": 2.68,
+      "max_v_mps": 3.85,
+      "yaw_cum_deg": 296.7,
+      "min_obs_dist_m": 5.12,
+      "guard_valid_ratio": 1.0
+    },
+    {
+      "slice_id": "20261214101800",
+      "frames": 600,
+      "mean_v_mps": 3.06,
+      "max_v_mps": 4.63,
+      "yaw_cum_deg": 140.7,
+      "min_obs_dist_m": 3.8,
+      "guard_valid_ratio": 0.0
+    },
+    {
+      "slice_id": "20261214102300",
+      "frames": 600,
+      "mean_v_mps": 3.31,
+      "max_v_mps": 6.02,
+      "yaw_cum_deg": 101.0,
+      "min_obs_dist_m": 3.01,
+      "guard_valid_ratio": 0.0
+    },
+    {
+      "slice_id": "20261214113500",
+      "frames": 600,
+      "mean_v_mps": 2.29,
+      "max_v_mps": 3.79,
+      "yaw_cum_deg": 80.5,
+      "min_obs_dist_m": 2.79,
+      "guard_valid_ratio": 1.0
+    },
+    {
+      "slice_id": "20261214112600",
+      "frames": 600,
+      "mean_v_mps": 3.15,
+      "max_v_mps": 5.81,
+      "yaw_cum_deg": 182.0,
+      "min_obs_dist_m": 6.25,
+      "guard_valid_ratio": 1.0
+    },
+    {
+      "slice_id": "20261214101600",
+      "frames": 600,
+      "mean_v_mps": 3.85,
+      "max_v_mps": 4.83,
+      "yaw_cum_deg": 83.4,
+      "min_obs_dist_m": 3.7,
+      "guard_valid_ratio": 0.0
+    },
+    {
+      "slice_id": "20261214102500",
+      "frames": 444,
+      "mean_v_mps": 3.73,
+      "max_v_mps": 5.54,
+      "yaw_cum_deg": 85.9,
+      "min_obs_dist_m": 3.97,
+      "guard_valid_ratio": 0.0
+    },
+    {
+      "slice_id": "20261214102400",
+      "frames": 600,
+      "mean_v_mps": 3.06,
+      "max_v_mps": 5.18,
+      "yaw_cum_deg": 17.8,
+      "min_obs_dist_m": 2.65,
+      "guard_valid_ratio": 0.0
+    },
+    {
+      "slice_id": "20261214113300",
+      "frames": 600,
+      "mean_v_mps": 2.48,
+      "max_v_mps": 4.27,
+      "yaw_cum_deg": 18.9,
+      "min_obs_dist_m": 2.96,
+      "guard_valid_ratio": 1.0
+    },
+    {
+      "slice_id": "20261214113600",
+      "frames": 600,
+      "mean_v_mps": 5.41,
+      "max_v_mps": 6.3,
+      "yaw_cum_deg": 17.7,
+      "min_obs_dist_m": 3.14,
+      "guard_valid_ratio": 1.0
+    }
+  ]
+}
